@@ -94,6 +94,11 @@ public class MxLintPaneExtensionWebViewModel : WebViewDockablePaneViewModel
                 {
                     _logService.Error($"Failed to persist diff setting: {ex.Message}");
                 }
+
+                if (ParseSwitchResults(args.Data))
+                {
+                    await SwitchModeResults(currentApp);
+                }
             }
 
             if (args.Message == "runLintNow")
@@ -105,6 +110,28 @@ public class MxLintPaneExtensionWebViewModel : WebViewDockablePaneViewModel
             {
                 _webView?.PostMessage("documentOpened");
                 await OpenDocument(currentApp, args.Data);
+            }
+
+            if (args.Message == "enableMxLint")
+            {
+                await new MxLint(currentApp, _logService).Enable();
+                _webView?.PostMessage("mxlintEnabledChanged");
+                await RunLint(currentApp, force: true);
+            }
+
+            if (args.Message == "disableMxLint")
+            {
+                var removeFiles = bool.TryParse(args.Data["removeFiles"]?.ToString(), out var remove) && remove;
+                await _lintLock.WaitAsync();
+                try
+                {
+                    await new MxLint(currentApp, _logService).Disable(removeFiles);
+                }
+                finally
+                {
+                    _lintLock.Release();
+                }
+                _webView?.PostMessage("mxlintEnabledChanged");
             }
         }
         catch (Exception ex)
@@ -192,6 +219,41 @@ public class MxLintPaneExtensionWebViewModel : WebViewDockablePaneViewModel
             : folder.GetDocuments().FirstOrDefault(d => d.Name == documentName);
     }
 
+    /// <summary>
+    /// Shows the last results of the newly selected diff mode right away. Switching to diff mode always lints the
+    /// uncommitted changes; switching to full mode never lints automatically (a full lint can be slow).
+    /// Waits for a running lint so results of the previous mode never overwrite the new view.
+    /// </summary>
+    private async Task SwitchModeResults(IModel currentApp)
+    {
+        var diffMode = _diffModeEnabled;
+        if (!new MxLint(currentApp, _logService).IsEnabled())
+        {
+            return;
+        }
+
+        await _lintLock.WaitAsync();
+        try
+        {
+            var current = await new MxLint(currentApp, _logService) { DiffMode = diffMode }.ActivateModeResults();
+            _webView?.PostMessage("lintSucceeded");
+            if (!diffMode && !current)
+            {
+                _webView?.PostMessage("modeResultsOutdated");
+            }
+            _webView?.PostMessage("refreshData");
+        }
+        finally
+        {
+            _lintLock.Release();
+        }
+
+        if (diffMode)
+        {
+            await RunLint(currentApp, force: true);
+        }
+    }
+
     private async Task<bool> RunLint(IModel currentApp, bool force)
     {
         await _lintLock.WaitAsync();
@@ -200,6 +262,12 @@ public class MxLintPaneExtensionWebViewModel : WebViewDockablePaneViewModel
         var mprFile = GetMprFile(currentApp.Root.DirectoryPath);
         if (mprFile == null)
         {
+            return false;
+        }
+
+        if (!new MxLint(currentApp, _logService).IsEnabled())
+        {
+            _logService.Debug("MxLint is not enabled for this project; skipping lint.");
             return false;
         }
 
@@ -245,6 +313,11 @@ public class MxLintPaneExtensionWebViewModel : WebViewDockablePaneViewModel
         return bool.TryParse(value, out var parsed) && parsed;
     }
 
+    private static bool ParseSwitchResults(JsonObject data)
+    {
+        return bool.TryParse(data["switchResults"]?.ToString(), out var parsed) && parsed;
+    }
+
     private static void WriteDebugToMxLintLog(IModel? app, string message)
     {
         if (app == null)
@@ -254,6 +327,11 @@ public class MxLintPaneExtensionWebViewModel : WebViewDockablePaneViewModel
 
         try
         {
+            if (!File.Exists(Path.Combine(app.Root.DirectoryPath, "mxlint.yaml")))
+            {
+                return;
+            }
+
             var cachePath = Path.Combine(app.Root.DirectoryPath, ".mendix-cache");
             Directory.CreateDirectory(cachePath);
             var logPath = Path.Combine(cachePath, "mxlint.logs");

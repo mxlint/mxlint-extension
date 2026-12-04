@@ -1,8 +1,8 @@
 .PHONY: all clean frontend rebuild
 
 # Version embedded into the built extension DLL. Release builds pass the release
-# tag (without the leading "v"), e.g. `make VERSION=3.7.1`.
-VERSION ?= 3.7.1
+# tag (without the leading "v"), e.g. `make VERSION=3.10.0`.
+VERSION ?= 3.10.0
 
 all: rebuild
 

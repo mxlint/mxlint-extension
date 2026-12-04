@@ -15,6 +15,7 @@ type ExtensionMessageResponse = {
   error?: string;
   ran?: boolean;
   lintSucceeded?: boolean;
+  resultsOutdated?: boolean;
   transport?: 'bridge' | 'http';
 };
 

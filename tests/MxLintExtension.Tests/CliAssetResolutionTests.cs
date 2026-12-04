@@ -45,6 +45,20 @@ public class CliAssetResolutionTests
     }
 
     [Fact]
+    public void ResolveCliAssetCandidates_WindowsSignedAsset_FallsBackToUnsigned()
+    {
+        var candidates = MxLint.ResolveCliAssetCandidates("mxlint-v3.19.0-windows-amd64-signed.exe");
+        Assert.Equal(new[] { "mxlint-v3.19.0-windows-amd64-signed.exe", "mxlint-v3.19.0-windows-amd64.exe" }, candidates);
+    }
+
+    [Fact]
+    public void ResolveCliAssetCandidates_MacAsset_HasNoFallback()
+    {
+        var candidates = MxLint.ResolveCliAssetCandidates("mxlint-v3.19.0-darwin-arm64");
+        Assert.Equal(new[] { "mxlint-v3.19.0-darwin-arm64" }, candidates);
+    }
+
+    [Fact]
     public void ResolveCliAssetName_ReturnsDarwinArm64Asset_ForMacArm64()
     {
         var assetName = MxLint.ResolveCliAssetName("v3.14.1", OSPlatform.OSX, Architecture.Arm64);

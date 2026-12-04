@@ -1,6 +1,7 @@
 using Mendix.StudioPro.ExtensionsAPI.Model;
 using Mendix.StudioPro.ExtensionsAPI.Services;
 using System.Diagnostics;
+using System.Formats.Tar;
 using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -14,7 +15,11 @@ namespace com.cinaq.MxLintExtension.Core;
 public class MxLint
 {
     private const string DefaultNoqaReason = "Skipped from MxLint extension";
-    internal const string DefaultCliVersion = "v3.17.2";
+    internal const string DefaultCliVersion = "v3.19.0";
+    internal const string BaselineKeyTrailer = "mxlint-baseline:";
+    private const string EmptyLintResultsJson = "{\"testsuites\":[],\"rules\":[]}";
+    // Lint runs share modelsource, its git repo and the results file, so they must never overlap.
+    private static readonly SemaphoreSlim LintRunLock = new(1, 1);
     private readonly IModel _model;
     private readonly ILogService _logService;
     private string _executablePath;
@@ -45,6 +50,25 @@ public class MxLint
     /// </summary>
     public async Task<bool> Lint()
     {
+        if (!IsEnabled())
+        {
+            _logService.Info("MxLint is not enabled for this project; skipping lint.");
+            return true;
+        }
+
+        await LintRunLock.WaitAsync();
+        try
+        {
+            return await LintExclusive();
+        }
+        finally
+        {
+            LintRunLock.Release();
+        }
+    }
+
+    private async Task<bool> LintExclusive()
+    {
         EnsureCacheDirectory();
         LogInfo("======== Lint run started ========");
         try
@@ -54,17 +78,16 @@ public class MxLint
             LogDebug($"Lint results path: {_lintResultsPath}");
             await EnsureConfigFile();
             await EnsureCli();
+            // Taken before exporting so model edits made during the run mark these results as outdated.
+            var resultsStamp = await ComputeResultsStamp();
+            var snapshotExportAsBaseline = DiffMode && await PrepareDiffBaseline();
             await ExportModel();
-            await InitModelsource();
-            if (!await ProjectHasPendingGitChanges())
+            if (snapshotExportAsBaseline)
             {
                 await CommitModelsource();
             }
-            else
-            {
-                LogInfo("Project git has pending changes; skipping modelsource commit.");
-            }
             await LintModel();
+            await SaveModeResults(resultsStamp);
             LogInfo("======== Lint run finished ========");
             return true;
         }
@@ -115,8 +138,113 @@ public class MxLint
         await RunProcess($"--config \"{_configPath}\" commit", "Committing modelsource");
     }
 
+    /// <summary>
+    /// Shows the last results of the current mode (diff or full) as the active lint results.
+    /// Returns true when those results are still current; false when they are missing or outdated
+    /// (model saved or project commit changed since), in which case the caller should lint again.
+    /// Missing results are replaced by an empty result set so results of the other mode are never shown.
+    /// </summary>
+    public async Task<bool> ActivateModeResults()
+    {
+        await LintRunLock.WaitAsync();
+        try
+        {
+            var resultsPath = await ResolveResultsPath();
+            if (resultsPath == null)
+            {
+                return false;
+            }
+
+            var modeResultsPath = ModeResultsPath;
+            Directory.CreateDirectory(Path.GetDirectoryName(resultsPath)!);
+            if (!File.Exists(modeResultsPath))
+            {
+                await File.WriteAllTextAsync(resultsPath, EmptyLintResultsJson, new UTF8Encoding(false));
+                // Marks these placeholder results as never produced by a lint run (the UI hides the run time).
+                File.SetLastWriteTimeUtc(resultsPath, DateTime.UnixEpoch);
+                LogInfo($"No previous {ModeName} lint results available.");
+                return false;
+            }
+
+            File.Copy(modeResultsPath, resultsPath, overwrite: true);
+            var stampPath = modeResultsPath + ".stamp";
+            var savedStamp = File.Exists(stampPath) ? await File.ReadAllTextAsync(stampPath) : null;
+            var current = savedStamp == await ComputeResultsStamp();
+            LogInfo($"Showing previous {ModeName} lint results ({(current ? "up to date" : "outdated")}).");
+            return current;
+        }
+        catch (Exception ex)
+        {
+            LogError($"Failed to switch to {ModeName} lint results: {ex.Message}", ex);
+            return false;
+        }
+        finally
+        {
+            LintRunLock.Release();
+        }
+    }
+
+    private string ModeName => DiffMode ? "diff" : "full";
+
+    private string ModeResultsPath => Path.Combine(_cachePath, $"lint-results-{ModeName}.json");
+
+    internal async Task SaveModeResults(string resultsStamp)
+    {
+        var resultsPath = await ResolveResultsPath();
+        if (resultsPath == null || !File.Exists(resultsPath))
+        {
+            return;
+        }
+
+        File.Copy(resultsPath, ModeResultsPath, overwrite: true);
+        await File.WriteAllTextAsync(ModeResultsPath + ".stamp", resultsStamp, new UTF8Encoding(false));
+    }
+
+    /// <summary>
+    /// Identifies the model state that lint results belong to: the saved model files, the lint config and,
+    /// in diff mode, the project commit used as baseline.
+    /// </summary>
+    internal async Task<string> ComputeResultsStamp()
+    {
+        var config = await ReadConfig();
+        var projectDirectory = ResolveProjectPath(string.IsNullOrWhiteSpace(config.ProjectDirectory) ? "." : config.ProjectDirectory);
+        var modelWriteTicks = 0L;
+        if (Directory.Exists(projectDirectory))
+        {
+            var modelFiles = Directory.EnumerateFiles(projectDirectory, "*.mpr", SearchOption.TopDirectoryOnly);
+            var mprContents = Path.Combine(projectDirectory, "mprcontents");
+            if (Directory.Exists(mprContents))
+            {
+                modelFiles = modelFiles.Concat(Directory.EnumerateFiles(mprContents, "*", SearchOption.AllDirectories));
+            }
+
+            foreach (var file in modelFiles)
+            {
+                modelWriteTicks = Math.Max(modelWriteTicks, File.GetLastWriteTimeUtc(file).Ticks);
+            }
+        }
+
+        // UI settings (diff/auto toggles, bookmarks) and the enabled flag do not affect lint results.
+        config.Ui = new MxLintConfigUi();
+        config.Enabled = null;
+        var configHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(config)))[..16];
+        var baseline = DiffMode ? (await ResolveProjectHead(projectDirectory))?.Sha ?? "snapshot" : "-";
+        return $"model={modelWriteTicks}|config={configHash}|baseline={baseline}";
+    }
+
+    private async Task<string?> ResolveResultsPath()
+    {
+        var config = await ReadConfig();
+        return string.IsNullOrWhiteSpace(config.Lint?.JsonFile) ? null : ResolveProjectPath(config.Lint.JsonFile);
+    }
+
     public async Task LintModel()
     {
+        var resultsPath = await ResolveResultsPath();
+        var previousWriteTime = resultsPath != null && File.Exists(resultsPath)
+            ? File.GetLastWriteTimeUtc(resultsPath)
+            : (DateTime?)null;
+
         var diffArg = DiffMode ? " --diff" : string.Empty;
         // CLI exits non-zero when rules fail; results JSON is still written, so allow non-zero.
         var exitCode = await RunProcessAllowNonZero($"--config \"{_configPath}\" lint{diffArg}", "Linting model");
@@ -124,56 +252,371 @@ public class MxLint
         {
             LogInfo($"Lint finished with exit code {exitCode} (rule findings are expected to be non-zero).");
         }
+
+        if (resultsPath == null)
+        {
+            return;
+        }
+
+        var resultsWritten = File.Exists(resultsPath)
+            && (previousWriteTime == null || File.GetLastWriteTimeUtc(resultsPath) != previousWriteTime);
+        if (resultsWritten)
+        {
+            return;
+        }
+
+        if (exitCode != 0)
+        {
+            throw new InvalidOperationException($"Linting model failed with exit code {exitCode}; no lint results were written.");
+        }
+
+        // `lint --diff` returns early without writing results when nothing changed; never show stale results.
+        Directory.CreateDirectory(Path.GetDirectoryName(resultsPath)!);
+        await File.WriteAllTextAsync(resultsPath, EmptyLintResultsJson, new UTF8Encoding(false));
+        LogInfo("No changed model documents to lint.");
     }
 
     /// <summary>
-    /// Returns true when the Mendix project directory has pending git changes.
-    /// Non-git directories, missing git, and git errors are treated as no pending changes.
+    /// Prepares the modelsource git repository so that <c>lint --diff</c> reports only the model changes
+    /// that are not yet committed in the project's git repository (the baseline is the model at project HEAD).
+    /// Returns true when no project git baseline is available and the upcoming export must be committed as
+    /// the baseline snapshot (diff mode then shows changes since the first lint run).
     /// </summary>
-    internal async Task<bool> ProjectHasPendingGitChanges()
+    internal async Task<bool> PrepareDiffBaseline()
     {
-        return await DirectoryHasPendingGitChanges(_model.Root.DirectoryPath, LogDebug);
-    }
+        var config = await ReadConfig();
+        var projectDirectory = ResolveProjectPath(string.IsNullOrWhiteSpace(config.ProjectDirectory) ? "." : config.ProjectDirectory);
+        var modelsourcePath = ResolveProjectPath(string.IsNullOrWhiteSpace(config.Modelsource) ? "modelsource" : config.Modelsource);
 
-    internal static async Task<bool> DirectoryHasPendingGitChanges(string directoryPath, Action<string>? log = null)
-    {
-        try
+        if (IsSameOrAncestorPath(modelsourcePath, _model.Root.DirectoryPath) || IsSameOrAncestorPath(modelsourcePath, projectDirectory))
         {
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = "git",
-                Arguments = "status --porcelain",
-                WorkingDirectory = directoryPath,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true
-            };
+            throw new InvalidOperationException(
+                $"Diff mode needs a dedicated modelsource folder inside the project, but modelsource is '{modelsourcePath}'.");
+        }
 
-            using var process = new Process { StartInfo = startInfo };
-            process.Start();
-            var stdout = await process.StandardOutput.ReadToEndAsync();
-            var stderr = await process.StandardError.ReadToEndAsync();
-            await process.WaitForExitAsync();
+        // The CLI cannot always create this folder itself (e.g. inside OneDrive), so create it first.
+        Directory.CreateDirectory(modelsourcePath);
+        await InitModelsource();
+        var modelsourceTopLevel = (await RunGitChecked(modelsourcePath, "rev-parse", "--show-toplevel")).Trim();
+        if (!PathsEqual(modelsourceTopLevel, modelsourcePath))
+        {
+            throw new InvalidOperationException(
+                $"Modelsource '{modelsourcePath}' is not its own git repository (git root is '{modelsourceTopLevel}').");
+        }
 
-            if (process.ExitCode != 0)
+        // Keep file contents byte-identical to the export so unchanged documents never show up as changes.
+        await RunGitChecked(modelsourcePath, "config", "core.autocrlf", "false");
+        await RunGitChecked(modelsourcePath, "config", "core.longpaths", "true");
+
+        var projectHead = await ResolveProjectHead(projectDirectory);
+        if (projectHead == null)
+        {
+            if (!await GitHasCommits(modelsourcePath))
             {
-                log?.Invoke(
-                    $"Project git status unavailable (exit {process.ExitCode}); treating as no pending changes. {stderr.Trim()}");
-                return false;
+                LogInfo("Project model is not tracked in git; diff mode will show changes made after this first lint run.");
+                return true;
             }
 
-            var hasPending = !string.IsNullOrWhiteSpace(stdout);
-            log?.Invoke(hasPending
-                ? "Project git has pending changes."
-                : "Project git working tree is clean.");
-            return hasPending;
-        }
-        catch (Exception ex)
-        {
-            log?.Invoke($"Project git status check failed; treating as no pending changes. {ex.Message}");
+            LogInfo("Project model is not tracked in git; diff mode compares with the snapshot from the first lint run.");
+            await ResetModelsourceToBaseline(modelsourcePath);
             return false;
         }
+
+        var baselineKey = BuildBaselineKey(projectHead.Sha, Path.GetFileName(_executablePath), config.Export);
+        if (await ReadBaselineKey(modelsourcePath) == baselineKey)
+        {
+            LogDebug($"Diff baseline is up to date with project commit {projectHead.Sha}.");
+        }
+        else
+        {
+            await BuildHeadBaseline(projectDirectory, projectHead, modelsourcePath, baselineKey);
+        }
+
+        await ResetModelsourceToBaseline(modelsourcePath);
+        return false;
+    }
+
+    internal sealed record ProjectGitHead(string Sha, string MprFileName, bool HasMprContents);
+
+    /// <summary>
+    /// Returns the project's HEAD commit when the project's .mpr file is tracked there; otherwise null.
+    /// </summary>
+    internal async Task<ProjectGitHead?> ResolveProjectHead(string projectDirectory)
+    {
+        var mprFiles = Directory.Exists(projectDirectory)
+            ? Directory.GetFiles(projectDirectory, "*.mpr")
+            : Array.Empty<string>();
+        if (mprFiles.Length != 1)
+        {
+            LogDebug($"Expected exactly one .mpr file in {projectDirectory}, found {mprFiles.Length}.");
+            return null;
+        }
+
+        var mprFileName = Path.GetFileName(mprFiles[0]);
+        var head = await RunGit(projectDirectory, "rev-parse", "--verify", "--quiet", "HEAD^{commit}");
+        if (head.ExitCode != 0)
+        {
+            LogDebug("Project directory has no git HEAD commit.");
+            return null;
+        }
+
+        if ((await RunGit(projectDirectory, "cat-file", "-e", $"HEAD:./{mprFileName}")).ExitCode != 0)
+        {
+            LogDebug($"{mprFileName} is not tracked in the project's git HEAD.");
+            return null;
+        }
+
+        var hasMprContents = (await RunGit(projectDirectory, "cat-file", "-e", "HEAD:./mprcontents")).ExitCode == 0;
+        return new ProjectGitHead(head.StdOut.Trim(), mprFileName, hasMprContents);
+    }
+
+    internal static string BuildBaselineKey(string projectHeadSha, string cliAssetName, MxLintConfigExport? export)
+    {
+        return $"{projectHeadSha}|{cliAssetName}|raw={export?.Raw ?? false}|appstore={export?.Appstore ?? false}|filter={export?.Filter ?? string.Empty}";
+    }
+
+    internal static async Task<string?> ReadBaselineKey(string modelsourcePath)
+    {
+        var log = await RunGit(modelsourcePath, "log", "-1", "--format=%B");
+        if (log.ExitCode != 0)
+        {
+            return null;
+        }
+
+        return log.StdOut
+            .Split('\n')
+            .Select(line => line.Trim())
+            .Where(line => line.StartsWith(BaselineKeyTrailer, StringComparison.Ordinal))
+            .Select(line => line[BaselineKeyTrailer.Length..].Trim())
+            .FirstOrDefault();
+    }
+
+    private async Task BuildHeadBaseline(string projectDirectory, ProjectGitHead head, string modelsourcePath, string baselineKey)
+    {
+        LogInfo($"Building diff baseline from project commit {head.Sha[..Math.Min(head.Sha.Length, 12)]}...");
+        var workDirectory = Path.Combine(_cachePath, "mxlint-baseline");
+        var projectCopy = Path.Combine(workDirectory, "project");
+        DeleteDirectory(workDirectory);
+        Directory.CreateDirectory(projectCopy);
+        try
+        {
+            await ExtractHeadModel(projectDirectory, head, projectCopy);
+
+            // Export into the real modelsource folder: the CLI shortens file names based on the absolute
+            // output path length, so any other folder could produce different names for the same document.
+            ClearModelsourceWorkingTree(modelsourcePath);
+            var overlayConfigPath = Path.Combine(workDirectory, "mxlint-baseline.yaml");
+            await File.WriteAllTextAsync(overlayConfigPath, BuildBaselineOverlayConfig(projectCopy), new UTF8Encoding(false));
+            await RunProcess($"--config \"{overlayConfigPath}\" export", "Exporting diff baseline");
+
+            await CommitBaselineTree(modelsourcePath, head.Sha, baselineKey);
+        }
+        finally
+        {
+            try
+            {
+                DeleteDirectory(workDirectory);
+            }
+            catch (Exception ex)
+            {
+                LogDebug($"Could not remove diff baseline work directory: {ex.Message}");
+            }
+        }
+    }
+
+    internal static async Task ExtractHeadModel(string projectDirectory, ProjectGitHead head, string destination)
+    {
+        var startInfo = CreateGitStartInfo(projectDirectory);
+        foreach (var arg in new[] { "archive", "--format=tar", "HEAD", "--", head.MprFileName })
+        {
+            startInfo.ArgumentList.Add(arg);
+        }
+        if (head.HasMprContents)
+        {
+            startInfo.ArgumentList.Add("mprcontents");
+        }
+
+        using var process = new Process { StartInfo = startInfo };
+        process.Start();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+        await TarFile.ExtractToDirectoryAsync(process.StandardOutput.BaseStream, destination, overwriteFiles: true);
+        // Drain trailing tar padding so git can exit.
+        await process.StandardOutput.BaseStream.CopyToAsync(Stream.Null);
+        await process.WaitForExitAsync();
+        var stderr = await stderrTask;
+        if (process.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"git archive of the project HEAD model failed: {stderr.Trim()}");
+        }
+    }
+
+    internal static string BuildBaselineOverlayConfig(string projectDirectory)
+    {
+        return $"projectDirectory: {QuoteYaml(projectDirectory)}\n";
+    }
+
+    /// <summary>
+    /// Removes everything from the modelsource folder except its git metadata.
+    /// </summary>
+    internal static void ClearModelsourceWorkingTree(string modelsourcePath)
+    {
+        var entries = Directory.EnumerateFileSystemEntries(modelsourcePath)
+            .Where(entry => !string.Equals(Path.GetFileName(entry), ".git", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        foreach (var entry in entries)
+        {
+            var files = Directory.Exists(entry)
+                ? Directory.EnumerateFiles(entry, "*", SearchOption.AllDirectories)
+                : new[] { entry };
+            foreach (var file in files)
+            {
+                File.SetAttributes(file, FileAttributes.Normal);
+                File.Delete(file);
+            }
+        }
+
+        // Empty folders are harmless for git; sync clients such as OneDrive can briefly lock them.
+        foreach (var directory in entries.Where(Directory.Exists))
+        {
+            try
+            {
+                Directory.Delete(directory, true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
+    /// <summary>
+    /// Commits the exported baseline in the modelsource folder, recording the baseline key as a trailer.
+    /// </summary>
+    internal static async Task CommitBaselineTree(string modelsourcePath, string projectHeadSha, string baselineKey)
+    {
+        await RunGitChecked(modelsourcePath, "add", "-A", ".");
+        await RunGitChecked(modelsourcePath,
+            "-c", "user.name=mxlint", "-c", "user.email=mxlint@localhost",
+            "commit", "--allow-empty", "--no-verify", "-q",
+            "-m", $"mxlint: diff baseline for project commit {projectHeadSha}",
+            "-m", $"{BaselineKeyTrailer} {baselineKey}");
+    }
+
+    /// <summary>
+    /// Restores the modelsource working tree to the baseline so stale files from renamed or deleted
+    /// documents disappear before the current model is exported over it.
+    /// </summary>
+    internal static async Task ResetModelsourceToBaseline(string modelsourcePath)
+    {
+        await RunGitChecked(modelsourcePath, "reset", "-q", "--hard", "HEAD");
+        var clean = await RunGit(modelsourcePath, "clean", "-fdq");
+        if (clean.ExitCode == 0)
+        {
+            return;
+        }
+
+        // Failing to remove an emptied folder (e.g. locked by OneDrive) is harmless; leftover files are not.
+        var leftovers = (await RunGitChecked(modelsourcePath, "ls-files", "--others", "--exclude-standard")).Trim();
+        if (leftovers.Length > 0)
+        {
+            throw new InvalidOperationException(
+                $"Could not remove stale files from modelsource: {clean.StdErr.Trim()}");
+        }
+    }
+
+    private static async Task<bool> GitHasCommits(string directory)
+    {
+        return (await RunGit(directory, "rev-parse", "--verify", "--quiet", "HEAD")).ExitCode == 0;
+    }
+
+    internal sealed record GitResult(int ExitCode, string StdOut, string StdErr);
+
+    private static ProcessStartInfo CreateGitStartInfo(string workingDirectory)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = "git",
+            WorkingDirectory = workingDirectory,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        startInfo.ArgumentList.Add("-c");
+        startInfo.ArgumentList.Add("core.longpaths=true");
+        return startInfo;
+    }
+
+    internal static async Task<GitResult> RunGit(string workingDirectory, params string[] args)
+    {
+        var startInfo = CreateGitStartInfo(workingDirectory);
+        foreach (var arg in args)
+        {
+            startInfo.ArgumentList.Add(arg);
+        }
+
+        using var process = new Process { StartInfo = startInfo };
+        process.Start();
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        return new GitResult(process.ExitCode, await stdoutTask, await stderrTask);
+    }
+
+    private static async Task<string> RunGitChecked(string workingDirectory, params string[] args)
+    {
+        var result = await RunGit(workingDirectory, args);
+        if (result.ExitCode != 0)
+        {
+            throw new InvalidOperationException(
+                $"git {string.Join(' ', args)} failed in {workingDirectory} (exit {result.ExitCode}): {result.StdErr.Trim()}");
+        }
+        return result.StdOut;
+    }
+
+    private string ResolveProjectPath(string path)
+    {
+        return Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(_model.Root.DirectoryPath, path));
+    }
+
+    internal static bool IsSameOrAncestorPath(string candidate, string path)
+    {
+        var normalizedCandidate = NormalizeDirectoryPath(candidate);
+        var normalizedPath = NormalizeDirectoryPath(path);
+        return normalizedPath.StartsWith(normalizedCandidate, PathComparison);
+    }
+
+    private static bool PathsEqual(string first, string second)
+    {
+        return string.Equals(NormalizeDirectoryPath(first), NormalizeDirectoryPath(second), PathComparison);
+    }
+
+    private static StringComparison PathComparison =>
+        OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    private static string NormalizeDirectoryPath(string path)
+    {
+        var full = Path.GetFullPath(path.Replace('/', Path.DirectorySeparatorChar));
+        return Path.EndsInDirectorySeparator(full) ? full : full + Path.DirectorySeparatorChar;
+    }
+
+    private static string QuoteYaml(string value)
+    {
+        return "'" + value.Replace("'", "''") + "'";
+    }
+
+    private static void DeleteDirectory(string path)
+    {
+        if (!Directory.Exists(path))
+        {
+            return;
+        }
+
+        foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+        {
+            File.SetAttributes(file, FileAttributes.Normal);
+        }
+        Directory.Delete(path, true);
     }
 
     public async Task AddNoqaRules(IEnumerable<NoqaDocumentRules> entries)
@@ -269,8 +712,6 @@ public class MxLint
 
     public async Task<List<string>> GetBookmarkedIds()
     {
-        EnsureCacheDirectory();
-        await EnsureConfigFile();
         var config = await ReadConfig();
         config.Ui ??= new MxLintConfigUi();
 
@@ -284,6 +725,12 @@ public class MxLint
 
     public async Task SaveBookmarkedIds(IEnumerable<string> bookmarks)
     {
+        if (!IsEnabled())
+        {
+            LogDebug("MxLint is not enabled for this project; not saving bookmarks.");
+            return;
+        }
+
         EnsureCacheDirectory();
         await EnsureConfigFile();
         var config = await ReadConfig();
@@ -299,10 +746,117 @@ public class MxLint
         await WriteConfig(config);
     }
 
-    public async Task<(bool Diff, bool AutoRefresh)> GetUiSettings()
+    /// <summary>
+    /// MxLint is enabled for a project when mxlint.yaml exists and does not say <c>enabled: false</c>.
+    /// Read-only, so it never creates files in projects that do not use MxLint.
+    /// </summary>
+    public bool IsEnabled()
+    {
+        if (!File.Exists(_configPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            var deserializer = new DeserializerBuilder()
+                .WithNamingConvention(CamelCaseNamingConvention.Instance)
+                .IgnoreUnmatchedProperties()
+                .Build();
+            var config = deserializer.Deserialize<MxLintConfig>(File.ReadAllText(_configPath));
+            return config?.Enabled ?? true;
+        }
+        catch (Exception ex)
+        {
+            // An unreadable config still means the user set MxLint up here; the lint run reports the error.
+            LogDebug($"Could not read enabled flag from {_configPath}: {ex.Message}");
+            return true;
+        }
+    }
+
+    /// <summary>Enables MxLint for the project, creating mxlint.yaml when it does not exist yet.</summary>
+    public async Task Enable()
     {
         EnsureCacheDirectory();
-        await EnsureConfigFile();
+        var config = File.Exists(_configPath) ? await ReadConfig() : CreateDefaultConfig();
+        config.Enabled = true;
+        await WriteConfig(config);
+        LogInfo("MxLint enabled for this project.");
+    }
+
+    /// <summary>
+    /// Disables MxLint for the project. With <paramref name="removeFiles"/> mxlint.yaml, the modelsource folder
+    /// (only when it lies inside the project) and MxLint's files in .mendix-cache are deleted; otherwise
+    /// mxlint.yaml is kept with <c>enabled: false</c>.
+    /// </summary>
+    public async Task Disable(bool removeFiles)
+    {
+        await LintRunLock.WaitAsync();
+        try
+        {
+            if (!removeFiles)
+            {
+                if (File.Exists(_configPath))
+                {
+                    var config = await ReadConfig();
+                    config.Enabled = false;
+                    await WriteConfig(config);
+                }
+                _logService.Info("MxLint disabled for this project; files kept.");
+                return;
+            }
+
+            var current = File.Exists(_configPath) ? await ReadConfig() : CreateDefaultConfig();
+            var projectRoot = _model.Root.DirectoryPath;
+            var toDelete = new List<string>
+            {
+                ResolveProjectPath(string.IsNullOrWhiteSpace(current.Modelsource) ? "modelsource" : current.Modelsource),
+                ResolveProjectPath(string.IsNullOrWhiteSpace(current.Rules?.Path) ? ".mendix-cache/rules" : current.Rules.Path),
+                ResolveProjectPath(string.IsNullOrWhiteSpace(current.Cache?.Directory) ? ".mendix-cache/mxlint" : current.Cache.Directory),
+                Path.Combine(_cachePath, "mxlint-baseline"),
+            };
+
+            foreach (var directory in toDelete)
+            {
+                // Never delete the project itself or anything outside it.
+                if (!IsSameOrAncestorPath(projectRoot, directory) || PathsEqual(projectRoot, directory)
+                    || PathsEqual(_cachePath, directory))
+                {
+                    continue;
+                }
+                DeleteDirectory(directory);
+            }
+
+            if (Directory.Exists(_cachePath))
+            {
+                foreach (var file in Directory.EnumerateFiles(_cachePath))
+                {
+                    var name = Path.GetFileName(file);
+                    if (name.StartsWith("mxlint", StringComparison.OrdinalIgnoreCase)
+                        || name.StartsWith("lint-results", StringComparison.OrdinalIgnoreCase))
+                    {
+                        File.SetAttributes(file, FileAttributes.Normal);
+                        File.Delete(file);
+                    }
+                }
+            }
+
+            if (File.Exists(_configPath))
+            {
+                File.Delete(_configPath);
+            }
+
+            _logService.Info("MxLint disabled for this project; MxLint files removed.");
+        }
+        finally
+        {
+            LintRunLock.Release();
+        }
+    }
+
+    public async Task<(bool Diff, bool AutoRefresh)> GetUiSettings()
+    {
+        // Read-only: must not create mxlint.yaml in projects where MxLint is not enabled.
         var config = await ReadConfig();
         config.Ui ??= new MxLintConfigUi();
         return (config.Ui.Diff ?? true, config.Ui.AutoRefresh ?? true);
@@ -310,6 +864,12 @@ public class MxLint
 
     public async Task SaveUiSettings(bool? diff = null, bool? autoRefresh = null)
     {
+        if (!IsEnabled())
+        {
+            LogDebug("MxLint is not enabled for this project; not saving UI settings.");
+            return;
+        }
+
         EnsureCacheDirectory();
         await EnsureConfigFile();
         var config = await ReadConfig();
@@ -376,7 +936,7 @@ public class MxLint
             }
         };
 
-        process.Start();
+        await StartCliProcess(process);
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
         await process.WaitForExitAsync();
@@ -384,33 +944,84 @@ public class MxLint
         return process.ExitCode;
     }
 
+    /// <summary>
+    /// Antivirus scanners briefly lock a freshly downloaded (unsigned) CLI, which makes starting it fail with
+    /// "Access is denied"; retry for a short while instead of failing the lint run.
+    /// </summary>
+    private async Task StartCliProcess(Process process)
+    {
+        const int accessDenied = 5;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                process.Start();
+                return;
+            }
+            catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == accessDenied && attempt < 10)
+            {
+                LogDebug($"CLI could not be started yet (access denied, attempt {attempt}); retrying.");
+                await Task.Delay(TimeSpan.FromSeconds(2));
+            }
+        }
+    }
+
     private async Task EnsureCli()
     {
         var currentOsPlatform = GetCurrentOSPlatform();
         var cliVersion = await ResolveConfiguredCliVersion();
         var cliAssetName = ResolveCliAssetName(cliVersion, currentOsPlatform, RuntimeInformation.OSArchitecture);
-        _executablePath = Path.Combine(_cachePath, ResolveLocalExecutableName(cliAssetName));
-        LogDebug($"CLI resolution: platform={currentOsPlatform}, arch={RuntimeInformation.OSArchitecture}, configuredVersion={cliVersion}, asset={cliAssetName}, targetPath={_executablePath}");
+        var candidates = ResolveCliAssetCandidates(cliAssetName);
+        LogDebug($"CLI resolution: platform={currentOsPlatform}, arch={RuntimeInformation.OSArchitecture}, configuredVersion={cliVersion}, assets={string.Join(", ", candidates)}");
 
-        if (File.Exists(_executablePath))
+        foreach (var candidate in candidates)
         {
-            LogDebug($"CLI already exists for version {cliVersion} at {_executablePath}");
-            return;
+            var localPath = Path.Combine(_cachePath, ResolveLocalExecutableName(candidate));
+            if (File.Exists(localPath))
+            {
+                _executablePath = localPath;
+                LogDebug($"CLI already exists for version {cliVersion} at {_executablePath}");
+                return;
+            }
         }
 
         var cliBaseUrl = $"https://github.com/mxlint/mxlint-cli/releases/download/{cliVersion}/";
         using var client = new HttpClient();
         client.DefaultRequestHeaders.UserAgent.ParseAdd("MxLintExtension/1.0");
-        var downloadUrl = $"{cliBaseUrl}{cliAssetName}";
-        LogInfo($"CLI not found. Downloading CLI from {downloadUrl}");
-        var response = await client.GetAsync(downloadUrl);
-        LogDebug($"CLI download response status: {(int)response.StatusCode} {response.ReasonPhrase}");
-        response.EnsureSuccessStatusCode();
-        await using var fs = new FileStream(_executablePath, FileMode.CreateNew);
-        await response.Content.CopyToAsync(fs);
-        var fileSize = new FileInfo(_executablePath).Length;
-        LogInfo($"CLI downloaded successfully to {_executablePath} ({fileSize} bytes)");
-        EnsureExecutablePermissions(currentOsPlatform);
+        foreach (var candidate in candidates)
+        {
+            var downloadUrl = $"{cliBaseUrl}{candidate}";
+            LogInfo($"CLI not found. Downloading CLI from {downloadUrl}");
+            using var response = await client.GetAsync(downloadUrl);
+            LogDebug($"CLI download response status: {(int)response.StatusCode} {response.ReasonPhrase}");
+            if (response.StatusCode == System.Net.HttpStatusCode.NotFound && candidate != candidates[^1])
+            {
+                continue;
+            }
+
+            response.EnsureSuccessStatusCode();
+            _executablePath = Path.Combine(_cachePath, ResolveLocalExecutableName(candidate));
+            await using (var fs = new FileStream(_executablePath, FileMode.CreateNew))
+            {
+                await response.Content.CopyToAsync(fs);
+            }
+            var fileSize = new FileInfo(_executablePath).Length;
+            LogInfo($"CLI downloaded successfully to {_executablePath} ({fileSize} bytes)");
+            EnsureExecutablePermissions(currentOsPlatform);
+            return;
+        }
+    }
+
+    /// <summary>
+    /// Windows releases publish signed executables, but some releases (e.g. v3.19.0) only ship unsigned ones,
+    /// so the unsigned asset is used as fallback.
+    /// </summary>
+    internal static IReadOnlyList<string> ResolveCliAssetCandidates(string cliAssetName)
+    {
+        const string signedSuffix = "-signed.exe";
+        return cliAssetName.EndsWith(signedSuffix, StringComparison.Ordinal)
+            ? new[] { cliAssetName, cliAssetName[..^signedSuffix.Length] + ".exe" }
+            : new[] { cliAssetName };
     }
 
     private async Task<string> ResolveConfiguredCliVersion()
@@ -662,12 +1273,16 @@ public class MxLint
 
         try
         {
-            if (!Directory.Exists(_cachePath))
+            // Projects that do not use MxLint must stay untouched, so only write the log file once MxLint is set up.
+            if (File.Exists(_configPath))
             {
-                Directory.CreateDirectory(_cachePath);
-            }
+                if (!Directory.Exists(_cachePath))
+                {
+                    Directory.CreateDirectory(_cachePath);
+                }
 
-            File.AppendAllText(_logFilePath, line + Environment.NewLine);
+                File.AppendAllText(_logFilePath, line + Environment.NewLine);
+            }
         }
         catch
         {
@@ -698,6 +1313,12 @@ public sealed class NoqaDocumentRules
 
 public sealed class MxLintConfig
 {
+    /// <summary>
+    /// Whether MxLint is used in this project. Null (key absent) counts as enabled so existing
+    /// configurations keep working; projects without mxlint.yaml are disabled.
+    /// </summary>
+    [YamlMember(DefaultValuesHandling = DefaultValuesHandling.OmitNull)]
+    public bool? Enabled { get; set; }
     public MxLintConfigRules Rules { get; set; } = new();
     public MxLintConfigLint Lint { get; set; } = new();
     public MxLintConfigCache Cache { get; set; } = new();
