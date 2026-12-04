@@ -9,6 +9,7 @@ export interface Stats {
   pass: number;
   skip: number;
   fail: number;
+  error: number;
   total: number;
   rules: number;
 }
