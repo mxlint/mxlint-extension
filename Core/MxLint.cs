@@ -154,6 +154,8 @@ public class MxLint
             if (!File.Exists(modeResultsPath))
             {
                 await File.WriteAllTextAsync(resultsPath, EmptyLintResultsJson, new UTF8Encoding(false));
+                // Marks these placeholder results as never produced by a lint run (the UI hides the run time).
+                File.SetLastWriteTimeUtc(resultsPath, DateTime.UnixEpoch);
                 LogInfo($"No previous {ModeName} lint results available.");
                 return false;
             }

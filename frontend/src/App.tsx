@@ -17,11 +17,11 @@ import type {
 } from '@/types';
 
 // Constants
-import { ROW_HEIGHT, FILTER_PRESETS, DEFAULT_SKIP_REASON } from '@/constants';
+import { ROW_HEIGHT, COMPACT_ROW_HEIGHT, FILTER_PRESETS, DEFAULT_SKIP_REASON } from '@/constants';
 import type { FilterPreset } from '@/constants';
 
 // Hooks
-import { useVirtualList, useResizableColumns, useResizablePanel, RESIZABLE_COLUMNS } from '@/hooks';
+import { useVirtualList, useResizableColumns, useCompactLayout, useResizablePanel, RESIZABLE_COLUMNS } from '@/hooks';
 
 // Utilities
 import {
@@ -106,6 +106,14 @@ const normalizeBookmarkKey = (value: string): string => {
 
 const FULL_RESULTS_OUTDATED_MESSAGE = 'Showing previous full-model results, which may be outdated. Click Run to lint the whole model.';
 
+/** Time only for runs today, otherwise date and time. */
+const formatLastRun = (date: Date): string => {
+  const sameDay = date.toDateString() === new Date().toDateString();
+  return sameDay
+    ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : date.toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+};
+
 const App: React.FC = () => {
   // Core state
   const [data, setData] = useState<LintResultsData>({ testsuites: [], rules: [] });
@@ -136,6 +144,7 @@ const App: React.FC = () => {
   const diffSwitchRequestedRef = useRef(false);
   const [uiSettingsReady, setUiSettingsReady] = useState(false);
   const [lintResultsOutdated, setLintResultsOutdated] = useState(false);
+  const [lastRunAt, setLastRunAt] = useState<Date | null>(null);
   const [selectedRowIndex, setSelectedRowIndex] = useState(-1);
   const [selectedIssues, setSelectedIssues] = useState<Set<string>>(() => new Set());
   const [showIssueModal, setShowIssueModal] = useState(false);
@@ -168,12 +177,15 @@ const App: React.FC = () => {
   const mainContentRef = useRef<HTMLDivElement>(null);
 
   // User-resizable table columns and detail panel
+  const compactLayout = useCompactLayout();
+  // Compact rows show the document below the rule name, so they need two lines.
+  const rowHeight = compactLayout ? COMPACT_ROW_HEIGHT : ROW_HEIGHT;
   const {
     columnWidths,
     tableStyle,
     startResize: startColumnResize,
     resetColumnWidths,
-  } = useResizableColumns(tableRef);
+  } = useResizableColumns(tableRef, compactLayout);
   const {
     width: detailPanelWidth,
     isResizing: isPanelResizing,
@@ -305,7 +317,7 @@ const App: React.FC = () => {
   const { visibleItems, totalHeight, offsetY } = useVirtualList(
     filteredTestcases,
     tableContainerRef,
-    ROW_HEIGHT
+    rowHeight
   );
 
   // Progress widths
@@ -333,6 +345,9 @@ const App: React.FC = () => {
           }
 
           const text = await response.text();
+          const resultsTime = response.headers.get('X-MxLint-Results-Time');
+          const parsedTime = resultsTime ? new Date(resultsTime) : null;
+          setLastRunAt(parsedTime && !Number.isNaN(parsedTime.getTime()) ? parsedTime : null);
           const newHash = djb2Hash(text);
           if (newHash !== dataHashRef.current) {
             dataHashRef.current = newHash;
@@ -525,13 +540,13 @@ const App: React.FC = () => {
   // Scroll selected row into view
   useEffect(() => {
     if (selectedRowIndex >= 0 && tableContainerRef.current) {
-      const scrollTo = selectedRowIndex * ROW_HEIGHT;
+      const scrollTo = selectedRowIndex * rowHeight;
       const container = tableContainerRef.current;
-      if (scrollTo < container.scrollTop || scrollTo > container.scrollTop + container.clientHeight - ROW_HEIGHT) {
+      if (scrollTo < container.scrollTop || scrollTo > container.scrollTop + container.clientHeight - rowHeight) {
         container.scrollTop = scrollTo - container.clientHeight / 2;
       }
     }
-  }, [selectedRowIndex]);
+  }, [selectedRowIndex, rowHeight]);
 
   // Handlers
   const handleOpenDocument = useCallback((docInfo: DocumentInfo) => postMessage('openDocument', docInfo), []);
@@ -1145,7 +1160,7 @@ const App: React.FC = () => {
             title="Dismiss warning"
             aria-label="Dismiss warning"
           >
-            ×
+            Ã—
           </button>
         </div>
       )}
@@ -1326,6 +1341,22 @@ const App: React.FC = () => {
 
       {/* Summary Section */}
       <div className="summary-section">
+        <div
+          className={`scope-indicator ${diffModeEnabled ? 'scope-diff' : 'scope-full'}`}
+          title={diffModeEnabled
+            ? 'Diff On: results cover only model documents changed since the last git commit'
+            : 'Diff Off: results cover the whole model'}
+        >
+          <span className="scope-label">
+            <span className="scope-dot" aria-hidden="true">●</span>
+            {diffModeEnabled ? 'Uncommitted changes' : 'Whole model'}
+          </span>
+          {lastRunAt && (
+            <span className="scope-last-run" title={lastRunAt.toLocaleString()}>
+              Last run {formatLastRun(lastRunAt)}
+            </span>
+          )}
+        </div>
         <div className="summary-stats">
           <div className="stat-item" title={`Passing: ${stats.pass} (${progressWidths.pass.toFixed(1)}%)`}>
             <span className="stat-label">Pass:</span>
@@ -1440,10 +1471,17 @@ const App: React.FC = () => {
         {/* Table */}
         <div className="table-container" ref={tableContainerRef}>
           {stats.total === 0 && !isLoading ? (
-            <EmptyState
-              title="No test cases found"
-              description="No lint test cases are available to display."
-            />
+            diffModeEnabled ? (
+              <EmptyState
+                title="No uncommitted model changes"
+                description="Diff mode only lints documents changed since the last git commit. Change the model, or turn Diff off to see results for the whole model."
+              />
+            ) : (
+              <EmptyState
+                title="No test cases found"
+                description="No lint test cases are available to display."
+              />
+            )
           ) : filteredTestcases.length === 0 ? (
             <EmptyState
               title="No results match your filters"
@@ -1509,8 +1547,8 @@ const App: React.FC = () => {
                     onToggleSelection={toggleIssueSelection}
                     onSelectRow={handleSelectRow} />
                 ))}
-                {totalHeight - offsetY - (visibleItems.length * ROW_HEIGHT) > 0 && (
-                  <tr style={{ height: totalHeight - offsetY - (visibleItems.length * ROW_HEIGHT) }} aria-hidden="true"><td></td></tr>
+                {totalHeight - offsetY - (visibleItems.length * rowHeight) > 0 && (
+                  <tr style={{ height: totalHeight - offsetY - (visibleItems.length * rowHeight) }} aria-hidden="true"><td></td></tr>
                 )}
               </tbody>
             </table>

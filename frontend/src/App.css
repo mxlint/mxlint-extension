@@ -329,6 +329,40 @@ html, body {
   flex-shrink: 0;
 }
 
+/* Which results are shown: uncommitted changes (diff) or the whole model. */
+.scope-indicator {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+
+.scope-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--ui-text-primary);
+}
+
+.scope-dot {
+  font-size: 10px;
+}
+
+.scope-diff .scope-dot {
+  color: var(--ui-color-info);
+}
+
+.scope-full .scope-dot {
+  color: var(--ui-text-muted);
+}
+
+.scope-last-run {
+  color: var(--ui-text-secondary);
+}
+
 .summary-stats {
   display: flex;
   gap: 24px;
@@ -871,7 +905,12 @@ body.is-resizing-columns * {
 }
 
 .col-severity {
-  width: 50px;
+  width: 96px;
+}
+
+/* Document line under the rule name is only shown in the compact layout. */
+.rule-document {
+  display: none;
 }
 
 .col-document {
@@ -1055,18 +1094,26 @@ body.is-resizing-columns * {
   /* Neutralize user column resizing on narrow screens: the compact layout
      manages widths itself. `!important` is required to beat the inline
      styles applied while resizing on wide layouts. */
-  .lint-table {
-    width: 100% !important;
-    min-width: 0 !important;
-  }
-
-  .lint-table col {
-    width: auto !important;
-  }
-
-  .column-resize-handle,
+  /* Column resizing stays available; the compact layout keeps its own stored widths. */
   .panel-resizer {
     display: none;
+  }
+
+  .lint-table td {
+    height: 48px;
+  }
+
+  .lint-table .col-rule .rule-name,
+  .lint-table .col-rule .rule-document {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .lint-table .col-rule .rule-document {
+    font-size: 11px;
+    color: var(--ui-text-secondary);
   }
 
   /* Keep the checkbox (multi-select) and bookmark action columns; only the
@@ -1088,7 +1135,7 @@ body.is-resizing-columns * {
   }
 
   .lint-table .col-severity {
-    width: 44px;
+    width: 84px;
     text-align: center;
   }
 

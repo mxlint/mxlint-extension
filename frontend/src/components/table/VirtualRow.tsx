@@ -87,7 +87,11 @@ export const VirtualRow: React.FC<VirtualRowProps> = React.memo(({
       </td>
       <td className="col-module" title={module}>{module}</td>
       <td className="col-doctype" title={doctype}>{doctype}</td>
-      <td className="col-rule" title={rule?.ruleName || 'Unknown'}>{rule?.ruleName || 'Unknown'}</td>
+      <td className="col-rule" title={`${rule?.ruleName || 'Unknown'}\n${module ? `${module} · ` : ''}${docname}`}>
+        <span className="rule-name">{rule?.ruleName || 'Unknown'}</span>
+        {/* Only shown in the compact layout, where the document and module columns are hidden. */}
+        <span className="rule-document">{module ? `${module} · ` : ''}{docname}</span>
+      </td>
       <td className="col-category">{rule?.category || 'N/A'}</td>
       <td className="col-status">
         <StatusCell status={status} skipReason={skipReason || undefined} />

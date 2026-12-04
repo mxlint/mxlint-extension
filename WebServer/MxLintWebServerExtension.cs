@@ -160,6 +160,12 @@ public class MxLintWebServerExtension : WebServerExtension
         try
         {
             var data = await File.ReadAllTextAsync(jsonPath, ct);
+            // Lets the UI show when these results were produced (mode switches copy the file but keep its time).
+            var resultsTime = File.GetLastWriteTimeUtc(jsonPath);
+            if (resultsTime > DateTime.UnixEpoch)
+            {
+                response.AddHeader("X-MxLint-Results-Time", resultsTime.ToString("o"));
+            }
             var jsonStream = new MemoryStream();
             jsonStream.Write(Encoding.UTF8.GetBytes(data));
             response.SendJsonAndClose(jsonStream);

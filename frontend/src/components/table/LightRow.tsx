@@ -43,7 +43,10 @@ export const LightRow: React.FC<LightRowProps> = ({ tc, isChecked, isSelected, o
         ) : tc.docname}
       </td>
       <td className="col-module" title={tc.module}>{tc.module}</td>
-      <td className="col-rule">{tc.rule?.ruleName || 'Unknown'}</td>
+      <td className="col-rule">
+        <span className="rule-name">{tc.rule?.ruleName || 'Unknown'}</span>
+        <span className="rule-document">{tc.module ? `${tc.module} · ` : ''}{tc.docname}</span>
+      </td>
       <td className="col-status">
         <StatusCell status={tc.status} skipReason={skipReason || undefined} />
       </td>
