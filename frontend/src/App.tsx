@@ -1494,8 +1494,10 @@ const App: React.FC = () => {
                 </tr>
               </thead>
               <tbody style={{ position: 'relative' }}>
+                {/* Spacer cells must not use colSpan: on narrow panes data columns are hidden with
+                    display:none, and a colSpan would add phantom columns that squeeze the table. */}
                 {offsetY > 0 && (
-                  <tr style={{ height: offsetY }} aria-hidden="true"><td colSpan={9}></td></tr>
+                  <tr style={{ height: offsetY }} aria-hidden="true"><td></td></tr>
                 )}
                 {visibleItems.map(({ item, index }) => (
                   <VirtualRow key={item.id} testcase={item} index={index}
@@ -1508,7 +1510,7 @@ const App: React.FC = () => {
                     onSelectRow={handleSelectRow} />
                 ))}
                 {totalHeight - offsetY - (visibleItems.length * ROW_HEIGHT) > 0 && (
-                  <tr style={{ height: totalHeight - offsetY - (visibleItems.length * ROW_HEIGHT) }} aria-hidden="true"><td colSpan={9}></td></tr>
+                  <tr style={{ height: totalHeight - offsetY - (visibleItems.length * ROW_HEIGHT) }} aria-hidden="true"><td></td></tr>
                 )}
               </tbody>
             </table>
