@@ -145,6 +145,10 @@ const App: React.FC = () => {
   const [uiSettingsReady, setUiSettingsReady] = useState(false);
   const [lintResultsOutdated, setLintResultsOutdated] = useState(false);
   const [lastRunAt, setLastRunAt] = useState<Date | null>(null);
+  // null until the backend reported whether MxLint is enabled for this project.
+  const [mxlintEnabled, setMxlintEnabled] = useState<boolean | null>(null);
+  const [showDisableDialog, setShowDisableDialog] = useState(false);
+  const [enableBusy, setEnableBusy] = useState(false);
   const [selectedRowIndex, setSelectedRowIndex] = useState(-1);
   const [selectedIssues, setSelectedIssues] = useState<Set<string>>(() => new Set());
   const [showIssueModal, setShowIssueModal] = useState(false);
@@ -333,6 +337,34 @@ const App: React.FC = () => {
   }, [stats]);
 
   // Data fetching
+  const reloadUiSettings = useCallback(async () => {
+    try {
+      const response = await fetch('./api/ui-settings');
+      if (response.ok) {
+        const payload = await response.json() as {
+          success?: boolean;
+          enabled?: boolean;
+          diffModeEnabled?: boolean;
+          autoRefreshEnabled?: boolean;
+        };
+        if (payload.success) {
+          // Older backends do not report `enabled`; MxLint is always active there.
+          setMxlintEnabled(payload.enabled !== false);
+          if (typeof payload.diffModeEnabled === 'boolean') {
+            setDiffModeEnabled(payload.diffModeEnabled);
+          }
+          if (typeof payload.autoRefreshEnabled === 'boolean') {
+            setAutoRefreshEnabled(payload.autoRefreshEnabled);
+          }
+        }
+      }
+    } catch {
+      // Keep defaults if loading fails.
+    } finally {
+      setUiSettingsReady(true);
+    }
+  }, []);
+
   const refreshData = useCallback(async () => {
     const endpoints = ['./api', './lint-results.json', '/lint-results.json'];
 
@@ -379,6 +411,7 @@ const App: React.FC = () => {
       else if (message === 'lintSucceeded') setLintResultsOutdated(false);
       else if (message === 'lintFailed') setLintResultsOutdated(true);
       else if (message === 'modeResultsOutdated') info(FULL_RESULTS_OUTDATED_MESSAGE);
+      else if (message === 'mxlintEnabledChanged') await reloadUiSettings();
     };
 
     if (addWebviewMessageListener(handleMessage)) {
@@ -387,7 +420,7 @@ const App: React.FC = () => {
     return () => {
       removeWebviewMessageListener(handleMessage);
     };
-  }, [refreshData, sendDiag, info]);
+  }, [refreshData, sendDiag, info, reloadUiSettings]);
 
   // Auto-refresh - use setTimeout to avoid synchronous setState in effect
   useEffect(() => {
@@ -421,33 +454,8 @@ const App: React.FC = () => {
   }, [refreshData, autoRefreshEnabled, uiSettingsReady]);
 
   useEffect(() => {
-    const loadUiSettings = async () => {
-      try {
-        const response = await fetch('./api/ui-settings');
-        if (response.ok) {
-          const payload = await response.json() as {
-            success?: boolean;
-            diffModeEnabled?: boolean;
-            autoRefreshEnabled?: boolean;
-          };
-          if (payload.success) {
-            if (typeof payload.diffModeEnabled === 'boolean') {
-              setDiffModeEnabled(payload.diffModeEnabled);
-            }
-            if (typeof payload.autoRefreshEnabled === 'boolean') {
-              setAutoRefreshEnabled(payload.autoRefreshEnabled);
-            }
-          }
-        }
-      } catch {
-        // Keep defaults if loading fails.
-      } finally {
-        setUiSettingsReady(true);
-      }
-    };
-
-    void loadUiSettings();
-  }, []);
+    void reloadUiSettings();
+  }, [reloadUiSettings]);
 
   useEffect(() => {
     if (!uiSettingsReady) {
@@ -634,6 +642,38 @@ const App: React.FC = () => {
       setSortDirection('asc');
     }
   }, [sortColumn]);
+
+  const handleEnableMxLint = useCallback(async () => {
+    setEnableBusy(true);
+    try {
+      const result = await sendExtensionMessage('enableMxLint');
+      if (!result.success) throw new Error(result.error || 'Could not enable MxLint.');
+      if (result.transport === 'http') {
+        setLintResultsOutdated(result.lintSucceeded === false);
+        await reloadUiSettings();
+        await refreshData();
+      } else {
+        // The bridge host confirms with mxlintEnabledChanged and pushes start/end/refreshData for the first lint.
+        setMxlintEnabled(true);
+      }
+      success('MxLint enabled for this project.');
+    } catch (err) {
+      toastError(err instanceof Error ? err.message : 'Could not enable MxLint.');
+    } finally {
+      setEnableBusy(false);
+    }
+  }, [reloadUiSettings, refreshData, success, toastError]);
+
+  const handleDisableMxLint = useCallback(async (removeFiles: boolean) => {
+    setShowDisableDialog(false);
+    const result = await sendExtensionMessage('disableMxLint', { removeFiles });
+    if (!result.success) {
+      toastError(result.error || 'Could not disable MxLint.');
+      return;
+    }
+    setMxlintEnabled(false);
+    success(removeFiles ? 'MxLint disabled and its files removed.' : 'MxLint disabled for this project.');
+  }, [success, toastError]);
 
   const handleManualRefresh = useCallback(async () => {
     sendDiag('manualRefreshClicked', `href=${window.location.href};hasBridge=${isWebviewBridgeAvailable()}`);
@@ -1148,6 +1188,26 @@ const App: React.FC = () => {
     handleOpenDocument, handleExport, handleManualRefresh, selectAllVisible, clearSelection,
     selectedCount, openIssueModal, clearSearch, setStatusOnly, getBookmarkKey]);
 
+  if (mxlintEnabled === false) {
+    return (
+      <div className="lint-pane">
+        <div className="mxlint-disabled">
+          <h2>MxLint is not enabled for this project</h2>
+          <p>
+            MxLint does nothing in this project until you enable it: no lint runs and no files are added.
+          </p>
+          <p className="mxlint-disabled__files">
+            Enabling adds <code>mxlint.yaml</code> and a <code>modelsource</code> folder to the project
+            (commit them to share MxLint with your team) and keeps its cache in <code>.mendix-cache</code>.
+          </p>
+          <Button variant="primary" onClick={() => void handleEnableMxLint()} disabled={enableBusy}>
+            {enableBusy ? 'Enabling…' : 'Enable MxLint'}
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="lint-pane">
       {lintResultsOutdated && (
@@ -1331,6 +1391,14 @@ const App: React.FC = () => {
             title="Edit mxlint.yaml configuration"
           />
           <Button size="sm" variant="ghost" icon={<KeyboardIcon />} onClick={() => setShowKeyboardShortcuts(true)} title="Show keyboard shortcuts (?)" />
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setShowDisableDialog(true)}
+            title="Disable MxLint for this project"
+          >
+            Disable
+          </Button>
           {version && (
             <span className="toolbar-version" title={`MxLint Extension version ${version}`}>
               v{version}
@@ -1631,6 +1699,27 @@ const App: React.FC = () => {
           </Button>
         </div>
         <IssueContentOutput value={issueContent} />
+      </Dialog>
+
+      <Dialog
+        isOpen={showDisableDialog}
+        onClose={() => setShowDisableDialog(false)}
+        title="Disable MxLint for this project?"
+        size="sm"
+        id="disable-dialog"
+        footer={(
+          <>
+            <Button variant="ghost" onClick={() => setShowDisableDialog(false)}>Cancel</Button>
+            <Button variant="secondary" onClick={() => void handleDisableMxLint(false)}>Disable, keep files</Button>
+            <Button variant="danger" onClick={() => void handleDisableMxLint(true)}>Disable and remove files</Button>
+          </>
+        )}
+      >
+        <p>MxLint stops linting this project. You can enable it again at any time.</p>
+        <ul className="disable-dialog-options">
+          <li><strong>Keep files</strong>: sets <code>enabled: false</code> in <code>mxlint.yaml</code> and keeps your configuration, skips and bookmarks.</li>
+          <li><strong>Remove files</strong>: deletes <code>mxlint.yaml</code>, the <code>modelsource</code> folder and MxLint&apos;s files in <code>.mendix-cache</code>.</li>
+        </ul>
       </Dialog>
 
       <Dialog

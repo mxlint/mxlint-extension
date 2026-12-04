@@ -111,6 +111,28 @@ public class MxLintPaneExtensionWebViewModel : WebViewDockablePaneViewModel
                 _webView?.PostMessage("documentOpened");
                 await OpenDocument(currentApp, args.Data);
             }
+
+            if (args.Message == "enableMxLint")
+            {
+                await new MxLint(currentApp, _logService).Enable();
+                _webView?.PostMessage("mxlintEnabledChanged");
+                await RunLint(currentApp, force: true);
+            }
+
+            if (args.Message == "disableMxLint")
+            {
+                var removeFiles = bool.TryParse(args.Data["removeFiles"]?.ToString(), out var remove) && remove;
+                await _lintLock.WaitAsync();
+                try
+                {
+                    await new MxLint(currentApp, _logService).Disable(removeFiles);
+                }
+                finally
+                {
+                    _lintLock.Release();
+                }
+                _webView?.PostMessage("mxlintEnabledChanged");
+            }
         }
         catch (Exception ex)
         {
@@ -205,6 +227,11 @@ public class MxLintPaneExtensionWebViewModel : WebViewDockablePaneViewModel
     private async Task SwitchModeResults(IModel currentApp)
     {
         var diffMode = _diffModeEnabled;
+        if (!new MxLint(currentApp, _logService).IsEnabled())
+        {
+            return;
+        }
+
         await _lintLock.WaitAsync();
         try
         {
@@ -235,6 +262,12 @@ public class MxLintPaneExtensionWebViewModel : WebViewDockablePaneViewModel
         var mprFile = GetMprFile(currentApp.Root.DirectoryPath);
         if (mprFile == null)
         {
+            return false;
+        }
+
+        if (!new MxLint(currentApp, _logService).IsEnabled())
+        {
+            _logService.Debug("MxLint is not enabled for this project; skipping lint.");
             return false;
         }
 
@@ -294,6 +327,11 @@ public class MxLintPaneExtensionWebViewModel : WebViewDockablePaneViewModel
 
         try
         {
+            if (!File.Exists(Path.Combine(app.Root.DirectoryPath, "mxlint.yaml")))
+            {
+                return;
+            }
+
             var cachePath = Path.Combine(app.Root.DirectoryPath, ".mendix-cache");
             Directory.CreateDirectory(cachePath);
             var logPath = Path.Combine(cachePath, "mxlint.logs");

@@ -6,6 +6,15 @@ While [mxlint-cli](https://github.com/mxlint/mxlint-cli) is designed for pipelin
 
 Refer to the frontend [README](frontend/README.md) for installation guidance and architectural details.
 
+## Enable MxLint per project
+
+MxLint only runs in projects where it is enabled, so opening any app in Studio Pro no longer adds MxLint files to it:
+
+- A project without `mxlint.yaml` is **disabled**: no lint runs and no files are created. The MxLint pane shows an **Enable MxLint** button.
+- **Enable MxLint** creates `mxlint.yaml` (or sets `enabled: true`) and starts a lint. Commit `mxlint.yaml` to enable MxLint for your whole team.
+- An existing `mxlint.yaml` without an `enabled` key counts as enabled, so projects that already use MxLint keep working.
+- **Disable** (toolbar) either sets `enabled: false` and keeps the configuration, or removes `mxlint.yaml`, the `modelsource` folder (only when it is inside the project) and MxLint's files in `.mendix-cache`.
+
 ## Diff mode (lint only current changes)
 
 With **Diff On** (the default), the extension lints only the model documents that differ from the project's last git commit (`HEAD`), i.e. your uncommitted changes in Studio Pro:

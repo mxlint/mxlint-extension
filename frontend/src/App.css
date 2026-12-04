@@ -2101,3 +2101,40 @@ body.is-resizing-columns * {
   justify-content: flex-end;
   gap: 8px;
 }
+
+/* ========== MxLint disabled for the project ========== */
+.mxlint-disabled {
+  max-width: 520px;
+  margin: 48px auto;
+  padding: 0 20px;
+  text-align: center;
+  color: var(--ui-text-primary);
+}
+
+.mxlint-disabled h2 {
+  font-size: 16px;
+  font-weight: 600;
+  margin: 0 0 12px;
+}
+
+.mxlint-disabled p {
+  margin: 0 0 12px;
+  line-height: 1.5;
+}
+
+.mxlint-disabled__files {
+  color: var(--ui-text-secondary);
+  font-size: 12px;
+}
+
+.mxlint-disabled code,
+.disable-dialog-options code {
+  font-family: var(--ui-font-mono, Consolas, monospace);
+  font-size: 0.95em;
+}
+
+.disable-dialog-options {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  line-height: 1.5;
+}

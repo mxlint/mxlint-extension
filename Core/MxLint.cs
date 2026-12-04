@@ -50,6 +50,12 @@ public class MxLint
     /// </summary>
     public async Task<bool> Lint()
     {
+        if (!IsEnabled())
+        {
+            _logService.Info("MxLint is not enabled for this project; skipping lint.");
+            return true;
+        }
+
         await LintRunLock.WaitAsync();
         try
         {
@@ -218,8 +224,9 @@ public class MxLint
             }
         }
 
-        // UI settings (diff/auto toggles) are stored in the same file but do not affect lint results.
-        config.Ui = null;
+        // UI settings (diff/auto toggles, bookmarks) and the enabled flag do not affect lint results.
+        config.Ui = new MxLintConfigUi();
+        config.Enabled = null;
         var configHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(config)))[..16];
         var baseline = DiffMode ? (await ResolveProjectHead(projectDirectory))?.Sha ?? "snapshot" : "-";
         return $"model={modelWriteTicks}|config={configHash}|baseline={baseline}";
@@ -705,8 +712,6 @@ public class MxLint
 
     public async Task<List<string>> GetBookmarkedIds()
     {
-        EnsureCacheDirectory();
-        await EnsureConfigFile();
         var config = await ReadConfig();
         config.Ui ??= new MxLintConfigUi();
 
@@ -720,6 +725,12 @@ public class MxLint
 
     public async Task SaveBookmarkedIds(IEnumerable<string> bookmarks)
     {
+        if (!IsEnabled())
+        {
+            LogDebug("MxLint is not enabled for this project; not saving bookmarks.");
+            return;
+        }
+
         EnsureCacheDirectory();
         await EnsureConfigFile();
         var config = await ReadConfig();
@@ -735,10 +746,117 @@ public class MxLint
         await WriteConfig(config);
     }
 
-    public async Task<(bool Diff, bool AutoRefresh)> GetUiSettings()
+    /// <summary>
+    /// MxLint is enabled for a project when mxlint.yaml exists and does not say <c>enabled: false</c>.
+    /// Read-only, so it never creates files in projects that do not use MxLint.
+    /// </summary>
+    public bool IsEnabled()
+    {
+        if (!File.Exists(_configPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            var deserializer = new DeserializerBuilder()
+                .WithNamingConvention(CamelCaseNamingConvention.Instance)
+                .IgnoreUnmatchedProperties()
+                .Build();
+            var config = deserializer.Deserialize<MxLintConfig>(File.ReadAllText(_configPath));
+            return config?.Enabled ?? true;
+        }
+        catch (Exception ex)
+        {
+            // An unreadable config still means the user set MxLint up here; the lint run reports the error.
+            LogDebug($"Could not read enabled flag from {_configPath}: {ex.Message}");
+            return true;
+        }
+    }
+
+    /// <summary>Enables MxLint for the project, creating mxlint.yaml when it does not exist yet.</summary>
+    public async Task Enable()
     {
         EnsureCacheDirectory();
-        await EnsureConfigFile();
+        var config = File.Exists(_configPath) ? await ReadConfig() : CreateDefaultConfig();
+        config.Enabled = true;
+        await WriteConfig(config);
+        LogInfo("MxLint enabled for this project.");
+    }
+
+    /// <summary>
+    /// Disables MxLint for the project. With <paramref name="removeFiles"/> mxlint.yaml, the modelsource folder
+    /// (only when it lies inside the project) and MxLint's files in .mendix-cache are deleted; otherwise
+    /// mxlint.yaml is kept with <c>enabled: false</c>.
+    /// </summary>
+    public async Task Disable(bool removeFiles)
+    {
+        await LintRunLock.WaitAsync();
+        try
+        {
+            if (!removeFiles)
+            {
+                if (File.Exists(_configPath))
+                {
+                    var config = await ReadConfig();
+                    config.Enabled = false;
+                    await WriteConfig(config);
+                }
+                _logService.Info("MxLint disabled for this project; files kept.");
+                return;
+            }
+
+            var current = File.Exists(_configPath) ? await ReadConfig() : CreateDefaultConfig();
+            var projectRoot = _model.Root.DirectoryPath;
+            var toDelete = new List<string>
+            {
+                ResolveProjectPath(string.IsNullOrWhiteSpace(current.Modelsource) ? "modelsource" : current.Modelsource),
+                ResolveProjectPath(string.IsNullOrWhiteSpace(current.Rules?.Path) ? ".mendix-cache/rules" : current.Rules.Path),
+                ResolveProjectPath(string.IsNullOrWhiteSpace(current.Cache?.Directory) ? ".mendix-cache/mxlint" : current.Cache.Directory),
+                Path.Combine(_cachePath, "mxlint-baseline"),
+            };
+
+            foreach (var directory in toDelete)
+            {
+                // Never delete the project itself or anything outside it.
+                if (!IsSameOrAncestorPath(projectRoot, directory) || PathsEqual(projectRoot, directory)
+                    || PathsEqual(_cachePath, directory))
+                {
+                    continue;
+                }
+                DeleteDirectory(directory);
+            }
+
+            if (Directory.Exists(_cachePath))
+            {
+                foreach (var file in Directory.EnumerateFiles(_cachePath))
+                {
+                    var name = Path.GetFileName(file);
+                    if (name.StartsWith("mxlint", StringComparison.OrdinalIgnoreCase)
+                        || name.StartsWith("lint-results", StringComparison.OrdinalIgnoreCase))
+                    {
+                        File.SetAttributes(file, FileAttributes.Normal);
+                        File.Delete(file);
+                    }
+                }
+            }
+
+            if (File.Exists(_configPath))
+            {
+                File.Delete(_configPath);
+            }
+
+            _logService.Info("MxLint disabled for this project; MxLint files removed.");
+        }
+        finally
+        {
+            LintRunLock.Release();
+        }
+    }
+
+    public async Task<(bool Diff, bool AutoRefresh)> GetUiSettings()
+    {
+        // Read-only: must not create mxlint.yaml in projects where MxLint is not enabled.
         var config = await ReadConfig();
         config.Ui ??= new MxLintConfigUi();
         return (config.Ui.Diff ?? true, config.Ui.AutoRefresh ?? true);
@@ -746,6 +864,12 @@ public class MxLint
 
     public async Task SaveUiSettings(bool? diff = null, bool? autoRefresh = null)
     {
+        if (!IsEnabled())
+        {
+            LogDebug("MxLint is not enabled for this project; not saving UI settings.");
+            return;
+        }
+
         EnsureCacheDirectory();
         await EnsureConfigFile();
         var config = await ReadConfig();
@@ -1149,12 +1273,16 @@ public class MxLint
 
         try
         {
-            if (!Directory.Exists(_cachePath))
+            // Projects that do not use MxLint must stay untouched, so only write the log file once MxLint is set up.
+            if (File.Exists(_configPath))
             {
-                Directory.CreateDirectory(_cachePath);
-            }
+                if (!Directory.Exists(_cachePath))
+                {
+                    Directory.CreateDirectory(_cachePath);
+                }
 
-            File.AppendAllText(_logFilePath, line + Environment.NewLine);
+                File.AppendAllText(_logFilePath, line + Environment.NewLine);
+            }
         }
         catch
         {
@@ -1185,6 +1313,12 @@ public sealed class NoqaDocumentRules
 
 public sealed class MxLintConfig
 {
+    /// <summary>
+    /// Whether MxLint is used in this project. Null (key absent) counts as enabled so existing
+    /// configurations keep working; projects without mxlint.yaml are disabled.
+    /// </summary>
+    [YamlMember(DefaultValuesHandling = DefaultValuesHandling.OmitNull)]
+    public bool? Enabled { get; set; }
     public MxLintConfigRules Rules { get; set; } = new();
     public MxLintConfigLint Lint { get; set; } = new();
     public MxLintConfigCache Cache { get; set; } = new();

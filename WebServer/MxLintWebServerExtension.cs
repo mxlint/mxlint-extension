@@ -101,6 +101,12 @@ public class MxLintWebServerExtension : WebServerExtension
             return;
         }
 
+        if (!new MxLint(currentApp, _logService).IsEnabled())
+        {
+            _logService.Info("MxLint is not enabled for this project; skipping initial lint.");
+            return;
+        }
+
         _logService.Info("ExtensionLoaded fired; starting initial lint in background.");
         _ = Task.Run(async () =>
         {
@@ -313,6 +319,11 @@ public class MxLintWebServerExtension : WebServerExtension
             try
             {
                 var mxlint = new MxLint(CurrentApp, _logService);
+                if (!mxlint.IsEnabled())
+                {
+                    SendJson(response, new { success = false, error = "MxLint is not enabled for this project." }, 409);
+                    return;
+                }
                 await mxlint.EnsureConfigFile();
                 var content = await File.ReadAllTextAsync(configPath, ct);
                 SendJson(response, new { success = true, content });
@@ -462,6 +473,7 @@ public class MxLintWebServerExtension : WebServerExtension
             SendJson(response, new
             {
                 success = true,
+                enabled = mxlint.IsEnabled(),
                 diffModeEnabled = diff,
                 autoRefreshEnabled = autoRefresh
             });
@@ -680,6 +692,37 @@ public class MxLintWebServerExtension : WebServerExtension
                 SendJson(response, new { success = true, ignored = true });
                 return;
 
+            case "enableMxLint":
+            {
+                await new MxLint(CurrentApp, _logService).Enable();
+                var (_, lintSucceeded) = await RunLintIfNeeded(CurrentApp, force: true, ct);
+                SendJson(response, new
+                {
+                    success = true,
+                    enabled = true,
+                    ran = true,
+                    lintSucceeded,
+                    error = lintSucceeded ? null : "Lint workflow failed. Displayed results may be outdated."
+                });
+                return;
+            }
+
+            case "disableMxLint":
+            {
+                var removeFiles = bool.TryParse(data["removeFiles"]?.ToString(), out var remove) && remove;
+                await _refreshLintLock.WaitAsync(ct);
+                try
+                {
+                    await new MxLint(CurrentApp, _logService).Disable(removeFiles);
+                }
+                finally
+                {
+                    _refreshLintLock.Release();
+                }
+                SendJson(response, new { success = true, enabled = false });
+                return;
+            }
+
             default:
                 SendJson(response, new { success = false, error = $"Unknown message: {message}" }, 400);
                 return;
@@ -693,6 +736,11 @@ public class MxLintWebServerExtension : WebServerExtension
     private async Task<(bool Ran, bool LintSucceeded, bool ResultsOutdated)> SwitchModeResults(IModel currentApp, CancellationToken ct)
     {
         var diffMode = _diffModeEnabled;
+        if (!CreateMxLint(currentApp).IsEnabled())
+        {
+            return (false, true, false);
+        }
+
         bool current;
         await _refreshLintLock.WaitAsync(ct);
         try
@@ -728,6 +776,11 @@ public class MxLintWebServerExtension : WebServerExtension
             if (!force && lastWrite <= _lastRefreshUpdateTime)
             {
                 _logService.Debug("HTTP refreshData: no changes detected.");
+                return (false, true);
+            }
+
+            if (!new MxLint(currentApp, _logService).IsEnabled())
+            {
                 return (false, true);
             }
 
@@ -863,6 +916,11 @@ public class MxLintWebServerExtension : WebServerExtension
 
         try
         {
+            if (!File.Exists(Path.Combine(app.Root.DirectoryPath, "mxlint.yaml")))
+            {
+                return;
+            }
+
             var cachePath = Path.Combine(app.Root.DirectoryPath, ".mendix-cache");
             Directory.CreateDirectory(cachePath);
             var logPath = Path.Combine(cachePath, "mxlint.logs");
