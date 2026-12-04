@@ -104,11 +104,13 @@ const normalizeBookmarkKey = (value: string): string => {
   return normalized;
 };
 
+const FULL_RESULTS_OUTDATED_MESSAGE = 'Showing previous full-model results, which may be outdated. Click Run to lint the whole model.';
+
 const App: React.FC = () => {
   // Core state
   const [data, setData] = useState<LintResultsData>({ testsuites: [], rules: [] });
   const [isLoading, setIsLoading] = useState(false);
-  const { success, error: toastError } = useToast();
+  const { success, error: toastError, info } = useToast();
 
   // Filter state
   const [showFilterPanel, setShowFilterPanel] = useState(false);
@@ -131,6 +133,7 @@ const App: React.FC = () => {
   const [showKeyboardShortcuts, setShowKeyboardShortcuts] = useState(false);
   const [autoRefreshEnabled, setAutoRefreshEnabled] = useState(true);
   const [diffModeEnabled, setDiffModeEnabled] = useState(true);
+  const diffSwitchRequestedRef = useRef(false);
   const [uiSettingsReady, setUiSettingsReady] = useState(false);
   const [lintResultsOutdated, setLintResultsOutdated] = useState(false);
   const [selectedRowIndex, setSelectedRowIndex] = useState(-1);
@@ -360,6 +363,7 @@ const App: React.FC = () => {
       else if (message === 'end') setIsLoading(false);
       else if (message === 'lintSucceeded') setLintResultsOutdated(false);
       else if (message === 'lintFailed') setLintResultsOutdated(true);
+      else if (message === 'modeResultsOutdated') info(FULL_RESULTS_OUTDATED_MESSAGE);
     };
 
     if (addWebviewMessageListener(handleMessage)) {
@@ -368,7 +372,7 @@ const App: React.FC = () => {
     return () => {
       removeWebviewMessageListener(handleMessage);
     };
-  }, [refreshData, sendDiag]);
+  }, [refreshData, sendDiag, info]);
 
   // Auto-refresh - use setTimeout to avoid synchronous setState in effect
   useEffect(() => {
@@ -441,8 +445,20 @@ const App: React.FC = () => {
     if (!uiSettingsReady) {
       return;
     }
-    void sendExtensionMessage('setDiffMode', { enabled: diffModeEnabled });
-  }, [diffModeEnabled, uiSettingsReady]);
+    const switchResults = diffSwitchRequestedRef.current;
+    diffSwitchRequestedRef.current = false;
+    void (async () => {
+      if (switchResults && !isWebviewBridgeAvailable()) setIsLoading(true);
+      const result = await sendExtensionMessage('setDiffMode', { enabled: diffModeEnabled, switchResults });
+      // The bridge host pushes start/end/refreshData itself; over HTTP the switch completes in the response.
+      if (switchResults && result.transport === 'http') {
+        setLintResultsOutdated(result.lintSucceeded === false);
+        if (result.resultsOutdated) info(FULL_RESULTS_OUTDATED_MESSAGE);
+        await refreshData();
+        setIsLoading(false);
+      }
+    })();
+  }, [diffModeEnabled, uiSettingsReady, refreshData, info]);
 
   useEffect(() => {
     const loadVersion = async () => {
@@ -1227,8 +1243,11 @@ const App: React.FC = () => {
           <Button
             size="sm"
             variant="ghost"
-            onClick={() => setDiffModeEnabled(prev => !prev)}
-            title="Toggle diff mode (only lint documents with unstaged git changes)"
+            onClick={() => {
+              diffSwitchRequestedRef.current = true;
+              setDiffModeEnabled(prev => !prev);
+            }}
+            title="Toggle diff mode: show results for uncommitted model changes only, or for the whole model"
             className={diffModeEnabled ? 'active' : ''}
           >
             Diff {diffModeEnabled ? 'On' : 'Off'}

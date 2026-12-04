@@ -609,6 +609,22 @@ public class MxLintWebServerExtension : WebServerExtension
                 {
                     _logService.Error($"Failed to persist diff setting: {ex.Message}");
                 }
+
+                if (ParseSwitchResults(data))
+                {
+                    var (ran, lintSucceeded, resultsOutdated) = await SwitchModeResults(CurrentApp, ct);
+                    SendJson(response, new
+                    {
+                        success = true,
+                        diffModeEnabled = _diffModeEnabled,
+                        ran,
+                        lintSucceeded,
+                        resultsOutdated,
+                        error = lintSucceeded ? null : "Lint workflow failed. Displayed results may be outdated."
+                    });
+                    return;
+                }
+
                 SendJson(response, new { success = true, diffModeEnabled = _diffModeEnabled });
                 return;
 
@@ -662,6 +678,33 @@ public class MxLintWebServerExtension : WebServerExtension
                 SendJson(response, new { success = false, error = $"Unknown message: {message}" }, 400);
                 return;
         }
+    }
+
+    /// <summary>
+    /// Shows the last results of the newly selected diff mode. Switching to diff mode always lints the uncommitted
+    /// changes; switching to full mode never lints automatically and reports whether its results are outdated.
+    /// </summary>
+    private async Task<(bool Ran, bool LintSucceeded, bool ResultsOutdated)> SwitchModeResults(IModel currentApp, CancellationToken ct)
+    {
+        var diffMode = _diffModeEnabled;
+        bool current;
+        await _refreshLintLock.WaitAsync(ct);
+        try
+        {
+            current = await CreateMxLint(currentApp).ActivateModeResults();
+        }
+        finally
+        {
+            _refreshLintLock.Release();
+        }
+
+        if (!diffMode)
+        {
+            return (false, true, !current);
+        }
+
+        var (ran, lintSucceeded) = await RunLintIfNeeded(currentApp, force: true, ct);
+        return (ran, lintSucceeded, false);
     }
 
     private async Task<(bool Ran, bool LintSucceeded)> RunLintIfNeeded(IModel currentApp, bool force, CancellationToken ct)
@@ -780,6 +823,11 @@ public class MxLintWebServerExtension : WebServerExtension
     {
         var value = data["enabled"]?.ToString();
         return bool.TryParse(value, out var parsed) && parsed;
+    }
+
+    private static bool ParseSwitchResults(JsonObject data)
+    {
+        return bool.TryParse(data["switchResults"]?.ToString(), out var parsed) && parsed;
     }
 
     private static void SendJson(HttpListenerResponse response, object payload, int statusCode = 200)
