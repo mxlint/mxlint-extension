@@ -87,33 +87,48 @@ public class MxLintWebServerExtension : WebServerExtension
         webServer.AddRoute("wwwroot/api/diag", ServeDiag);
         _logService.Info($"Registered {files.Length} static file routes and API routes: api/* and wwwroot/api/*");
 
-        // Auto-run an initial lint when the app finishes loading so results are ready
-        // even if the MxLint pane has not been opened yet (e.g. in headless CI sessions).
+        // Auto-run an initial lint once the app is available so results are ready even if the MxLint
+        // pane has not been opened yet (e.g. in headless CI sessions). ExtensionLoaded can fire before this
+        // subscription exists or before CurrentApp is set, so the initial lint also starts from here.
         Subscribe<ExtensionLoaded>(TriggerInitialLint);
+        TriggerInitialLint();
     }
+
+    private int _initialLintStarted;
 
     private void TriggerInitialLint()
     {
-        var currentApp = CurrentApp;
-        if (currentApp == null)
+        if (Interlocked.Exchange(ref _initialLintStarted, 1) == 1)
         {
-            _logService.Info("ExtensionLoaded fired without a current app; skipping initial lint.");
             return;
         }
 
-        if (!new MxLint(currentApp, _logService).IsEnabled())
-        {
-            _logService.Info("MxLint is not enabled for this project; skipping initial lint.");
-            return;
-        }
-
-        _logService.Info("ExtensionLoaded fired; starting initial lint in background.");
         _ = Task.Run(async () =>
         {
             try
             {
-                var mxlint = CreateMxLint(currentApp);
-                var lintSucceeded = await mxlint.Lint();
+                var currentApp = CurrentApp;
+                var deadline = DateTime.UtcNow.AddMinutes(10);
+                while (currentApp == null && DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(2));
+                    currentApp = CurrentApp;
+                }
+
+                if (currentApp == null)
+                {
+                    _logService.Info("No app was opened; skipping initial lint.");
+                    return;
+                }
+
+                if (!new MxLint(currentApp, _logService).IsEnabled())
+                {
+                    _logService.Info("MxLint is not enabled for this project; skipping initial lint.");
+                    return;
+                }
+
+                _logService.Info("App available; starting initial lint in background.");
+                var lintSucceeded = await CreateMxLint(currentApp).Lint();
                 if (!lintSucceeded)
                 {
                     _logService.Error("Initial lint run failed; UI may show outdated results.");
