@@ -7,7 +7,7 @@
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
     <!-- Default version for local/dev builds. Release builds override this via
          `dotnet build -p:Version=x.y.z` (see Makefile / release workflow). -->
-    <Version>3.7.1</Version>
+    <Version>3.10.0</Version>
   </PropertyGroup>
 
   <ItemGroup>

@@ -16,6 +16,6 @@ With **Diff On** (the default), the extension lints only the model documents tha
 - If the project's `.mpr` is not tracked in its own git repository, the first lint takes a snapshot and later runs show the changes since that snapshot.
 - Toggling **Diff On/Off** immediately shows the last results of that mode (kept in `.mendix-cache/lint-results-diff.json` and `lint-results-full.json`). Switching to **Diff On** always starts a lint of the uncommitted changes right away. Switching to **Diff Off** never lints automatically; when the full results are missing or outdated (model saved, `mxlint.yaml` changed since), a notice asks you to click **Run**.
 
-`modelsource` must be a dedicated folder inside the project. On Windows with Controlled Folder Access enabled, allow `.mendix-cache\mxlint-<version>-windows-amd64-signed.exe` when the project is in a protected folder such as Documents.
+`modelsource` must be a dedicated folder inside the project. On Windows with Controlled Folder Access enabled, allow `.mendix-cache\mxlint-<version>-windows-amd64[-signed].exe` when the project is in a protected folder such as Documents.
 
 See the [official docs](https://mxlint.cinaq.com)

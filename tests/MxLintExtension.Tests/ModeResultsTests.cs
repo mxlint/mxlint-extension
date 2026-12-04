@@ -35,6 +35,24 @@ public class ModeResultsTests
     }
 
     [Fact]
+    public async Task ActivateModeResults_UiSettingChangedAfterLint_KeepsResultsCurrent()
+    {
+        using var fixture = new TestFixture();
+        await File.WriteAllTextAsync(Path.Combine(fixture.ProjectDir, "App.mpr"), "model");
+        var resultsPath = Path.Combine(fixture.CachePath, "lint-results.json");
+        Directory.CreateDirectory(fixture.CachePath);
+        await File.WriteAllTextAsync(resultsPath, DiffResults);
+        var diff = new MxLint(fixture.Model, fixture.LogService) { DiffMode = true };
+        await diff.EnsureConfigFile();
+        await diff.SaveModeResults(await diff.ComputeResultsStamp());
+
+        await diff.SaveUiSettings(diff: false);
+        await diff.SaveUiSettings(diff: true);
+
+        Assert.True(await diff.ActivateModeResults());
+    }
+
+    [Fact]
     public async Task ActivateModeResults_ModelSavedAfterLint_ShowsCachedResultsAsOutdated()
     {
         using var fixture = new TestFixture();

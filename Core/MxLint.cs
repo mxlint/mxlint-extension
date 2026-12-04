@@ -15,7 +15,7 @@ namespace com.cinaq.MxLintExtension.Core;
 public class MxLint
 {
     private const string DefaultNoqaReason = "Skipped from MxLint extension";
-    internal const string DefaultCliVersion = "v3.17.2";
+    internal const string DefaultCliVersion = "v3.19.0";
     internal const string BaselineKeyTrailer = "mxlint-baseline:";
     private const string EmptyLintResultsJson = "{\"testsuites\":[],\"rules\":[]}";
     // Lint runs share modelsource, its git repo and the results file, so they must never overlap.
@@ -216,9 +216,11 @@ public class MxLint
             }
         }
 
-        var configWriteTicks = File.Exists(_configPath) ? File.GetLastWriteTimeUtc(_configPath).Ticks : 0L;
+        // UI settings (diff/auto toggles) are stored in the same file but do not affect lint results.
+        config.Ui = null;
+        var configHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(config)))[..16];
         var baseline = DiffMode ? (await ResolveProjectHead(projectDirectory))?.Sha ?? "snapshot" : "-";
-        return $"model={modelWriteTicks}|config={configWriteTicks}|baseline={baseline}";
+        return $"model={modelWriteTicks}|config={configHash}|baseline={baseline}";
     }
 
     private async Task<string?> ResolveResultsPath()
@@ -808,7 +810,7 @@ public class MxLint
             }
         };
 
-        process.Start();
+        await StartCliProcess(process);
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
         await process.WaitForExitAsync();
@@ -816,33 +818,84 @@ public class MxLint
         return process.ExitCode;
     }
 
+    /// <summary>
+    /// Antivirus scanners briefly lock a freshly downloaded (unsigned) CLI, which makes starting it fail with
+    /// "Access is denied"; retry for a short while instead of failing the lint run.
+    /// </summary>
+    private async Task StartCliProcess(Process process)
+    {
+        const int accessDenied = 5;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                process.Start();
+                return;
+            }
+            catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == accessDenied && attempt < 10)
+            {
+                LogDebug($"CLI could not be started yet (access denied, attempt {attempt}); retrying.");
+                await Task.Delay(TimeSpan.FromSeconds(2));
+            }
+        }
+    }
+
     private async Task EnsureCli()
     {
         var currentOsPlatform = GetCurrentOSPlatform();
         var cliVersion = await ResolveConfiguredCliVersion();
         var cliAssetName = ResolveCliAssetName(cliVersion, currentOsPlatform, RuntimeInformation.OSArchitecture);
-        _executablePath = Path.Combine(_cachePath, ResolveLocalExecutableName(cliAssetName));
-        LogDebug($"CLI resolution: platform={currentOsPlatform}, arch={RuntimeInformation.OSArchitecture}, configuredVersion={cliVersion}, asset={cliAssetName}, targetPath={_executablePath}");
+        var candidates = ResolveCliAssetCandidates(cliAssetName);
+        LogDebug($"CLI resolution: platform={currentOsPlatform}, arch={RuntimeInformation.OSArchitecture}, configuredVersion={cliVersion}, assets={string.Join(", ", candidates)}");
 
-        if (File.Exists(_executablePath))
+        foreach (var candidate in candidates)
         {
-            LogDebug($"CLI already exists for version {cliVersion} at {_executablePath}");
-            return;
+            var localPath = Path.Combine(_cachePath, ResolveLocalExecutableName(candidate));
+            if (File.Exists(localPath))
+            {
+                _executablePath = localPath;
+                LogDebug($"CLI already exists for version {cliVersion} at {_executablePath}");
+                return;
+            }
         }
 
         var cliBaseUrl = $"https://github.com/mxlint/mxlint-cli/releases/download/{cliVersion}/";
         using var client = new HttpClient();
         client.DefaultRequestHeaders.UserAgent.ParseAdd("MxLintExtension/1.0");
-        var downloadUrl = $"{cliBaseUrl}{cliAssetName}";
-        LogInfo($"CLI not found. Downloading CLI from {downloadUrl}");
-        var response = await client.GetAsync(downloadUrl);
-        LogDebug($"CLI download response status: {(int)response.StatusCode} {response.ReasonPhrase}");
-        response.EnsureSuccessStatusCode();
-        await using var fs = new FileStream(_executablePath, FileMode.CreateNew);
-        await response.Content.CopyToAsync(fs);
-        var fileSize = new FileInfo(_executablePath).Length;
-        LogInfo($"CLI downloaded successfully to {_executablePath} ({fileSize} bytes)");
-        EnsureExecutablePermissions(currentOsPlatform);
+        foreach (var candidate in candidates)
+        {
+            var downloadUrl = $"{cliBaseUrl}{candidate}";
+            LogInfo($"CLI not found. Downloading CLI from {downloadUrl}");
+            using var response = await client.GetAsync(downloadUrl);
+            LogDebug($"CLI download response status: {(int)response.StatusCode} {response.ReasonPhrase}");
+            if (response.StatusCode == System.Net.HttpStatusCode.NotFound && candidate != candidates[^1])
+            {
+                continue;
+            }
+
+            response.EnsureSuccessStatusCode();
+            _executablePath = Path.Combine(_cachePath, ResolveLocalExecutableName(candidate));
+            await using (var fs = new FileStream(_executablePath, FileMode.CreateNew))
+            {
+                await response.Content.CopyToAsync(fs);
+            }
+            var fileSize = new FileInfo(_executablePath).Length;
+            LogInfo($"CLI downloaded successfully to {_executablePath} ({fileSize} bytes)");
+            EnsureExecutablePermissions(currentOsPlatform);
+            return;
+        }
+    }
+
+    /// <summary>
+    /// Windows releases publish signed executables, but some releases (e.g. v3.19.0) only ship unsigned ones,
+    /// so the unsigned asset is used as fallback.
+    /// </summary>
+    internal static IReadOnlyList<string> ResolveCliAssetCandidates(string cliAssetName)
+    {
+        const string signedSuffix = "-signed.exe";
+        return cliAssetName.EndsWith(signedSuffix, StringComparison.Ordinal)
+            ? new[] { cliAssetName, cliAssetName[..^signedSuffix.Length] + ".exe" }
+            : new[] { cliAssetName };
     }
 
     private async Task<string> ResolveConfiguredCliVersion()
