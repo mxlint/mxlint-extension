@@ -29,7 +29,7 @@ export const DetailPanel: React.FC<DetailPanelProps> = React.memo(({ testcase, o
   const { rule, status, module, docname, doctype, name, originalPath } = testcase;
   const severityClass = rule?.severity?.toLowerCase() || 'low';
   const isClickable = isOpenableDocument(docname);
-  const errorMessages = status === 'fail' ? getErrorMessages(testcase) : [];
+  const errorMessages = (status === 'fail' || status === 'error') ? getErrorMessages(testcase) : [];
   const hasDistinctOriginalPath = Boolean(originalPath && originalPath !== name);
 
   const handleOpenDoc = () => {

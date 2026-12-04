@@ -11,6 +11,7 @@ const STATUS_ICONS: Record<string, React.FC> = {
   pass: CheckIcon,
   skip: SkipIcon,
   fail: ErrorIcon,
+  error: ErrorIcon,
 };
 
 /**

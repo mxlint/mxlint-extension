@@ -113,7 +113,7 @@ const App: React.FC = () => {
   // Filter state
   const [showFilterPanel, setShowFilterPanel] = useState(false);
   const [severityFilters, setSeverityFilters] = useState<Severity[]>(['HIGH', 'MEDIUM', 'LOW']);
-  const [statusFilters, setStatusFilters] = useState<Status[]>(['fail']);
+  const [statusFilters, setStatusFilters] = useState<Status[]>(['fail', 'error']);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedModules, setSelectedModules] = useState<string[]>([]);
   const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
@@ -223,7 +223,7 @@ const App: React.FC = () => {
 
   // Calculate stats (without status filter for badge counts)
   const stats = useMemo((): Stats => {
-    let pass = 0, skip = 0, fail = 0;
+    let pass = 0, skip = 0, fail = 0, error = 0;
     const severitySet = new Set(severityFilters);
     const moduleSet = selectedModules.length > 0 ? new Set(selectedModules) : null;
     const categorySet = selectedCategories.length > 0 ? new Set(selectedCategories) : null;
@@ -231,9 +231,10 @@ const App: React.FC = () => {
     const searchLower = searchQuery.toLowerCase().trim();
 
     for (const tc of allTestcases) {
-      if (!tc.rule?.severity || !severitySet.has(tc.rule.severity)) continue;
+      // Runtime/tool errors may not have a rule severity; keep them visible in stats.
+      if (tc.status !== 'error' && (!tc.rule?.severity || !severitySet.has(tc.rule.severity))) continue;
       if (moduleSet && !moduleSet.has(tc.module)) continue;
-      if (categorySet && (!tc.rule?.category || !categorySet.has(tc.rule.category))) continue;
+      if (categorySet && tc.status !== 'error' && (!tc.rule?.category || !categorySet.has(tc.rule.category))) continue;
       if (docTypeSet && !docTypeSet.has(tc.doctype)) continue;
       if (showBookmarkedOnly && !bookmarkedIds.has(getBookmarkKey(tc))) continue;
 
@@ -242,12 +243,13 @@ const App: React.FC = () => {
         if (!searchable.includes(searchLower)) continue;
       }
 
-      if (tc.status === 'fail') fail++;
+      if (tc.status === 'error') error++;
+      else if (tc.status === 'fail') fail++;
       else if (tc.status === 'skip') skip++;
       else pass++;
     }
 
-    return { pass, skip, fail, total: pass + skip + fail, rules: data.rules.length };
+    return { pass, skip, fail, error, total: pass + skip + fail + error, rules: data.rules.length };
   }, [allTestcases, severityFilters, selectedModules, selectedCategories, selectedDocTypes,
     searchQuery, showBookmarkedOnly, bookmarkedIds, data.rules.length, getBookmarkKey]);
 
@@ -263,10 +265,10 @@ const App: React.FC = () => {
     const filtered: ProcessedTestCaseWithId[] = [];
 
     for (const tc of allTestcases) {
-      if (!tc.rule?.severity || !severitySet.has(tc.rule.severity)) continue;
+      if (tc.status !== 'error' && (!tc.rule?.severity || !severitySet.has(tc.rule.severity))) continue;
       if (!statusSet.has(tc.status)) continue;
       if (moduleSet && !moduleSet.has(tc.module)) continue;
-      if (categorySet && (!tc.rule?.category || !categorySet.has(tc.rule.category))) continue;
+      if (categorySet && tc.status !== 'error' && (!tc.rule?.category || !categorySet.has(tc.rule.category))) continue;
       if (docTypeSet && !docTypeSet.has(tc.doctype)) continue;
       if (showBookmarkedOnly && !bookmarkedIds.has(getBookmarkKey(tc))) continue;
 
@@ -305,9 +307,14 @@ const App: React.FC = () => {
 
   // Progress widths
   const progressWidths = useMemo(() => {
-    const { pass, skip, fail, total } = stats;
-    if (total === 0) return { pass: 0, skip: 0, fail: 0 };
-    return { pass: (pass / total) * 100, skip: (skip / total) * 100, fail: (fail / total) * 100 };
+    const { pass, skip, fail, error, total } = stats;
+    if (total === 0) return { pass: 0, skip: 0, fail: 0, error: 0 };
+    return {
+      pass: (pass / total) * 100,
+      skip: (skip / total) * 100,
+      fail: (fail / total) * 100,
+      error: (error / total) * 100,
+    };
   }, [stats]);
 
   // Data fetching
@@ -752,7 +759,7 @@ const App: React.FC = () => {
 
   const clearAllFilters = useCallback(() => {
     setSeverityFilters(['HIGH', 'MEDIUM', 'LOW']);
-    setStatusFilters(['fail']);
+    setStatusFilters(['fail', 'error']);
     setSelectedModules([]);
     setSelectedCategories([]);
     setSelectedDocTypes([]);
@@ -1020,9 +1027,11 @@ const App: React.FC = () => {
     }
   }, [filteredTestcases]);
 
+  const hasDefaultStatusFilters =
+    statusFilters.length === 2 && statusFilters.includes('fail') && statusFilters.includes('error');
   const hasActiveFilters = searchQuery || selectedModules.length || selectedCategories.length ||
     selectedDocTypes.length || showBookmarkedOnly || severityFilters.length !== 3 ||
-    statusFilters.length !== 1 || !statusFilters.includes('fail');
+    !hasDefaultStatusFilters;
 
   const selectedCount = useMemo(() =>
     filteredTestcases.filter(tc => selectedIssues.has(tc.id)).length,
@@ -1047,6 +1056,7 @@ const App: React.FC = () => {
         case '1': setStatusOnly('fail'); break;
         case '2': setStatusOnly('skip'); break;
         case '3': setStatusOnly('pass'); break;
+        case '4': setStatusOnly('error'); break;
         case 'r': case 'R': void handleManualRefresh(); break;
         case 'b': case 'B':
           if (selectedRowIndex >= 0 && filteredTestcases[selectedRowIndex]) {
@@ -1123,17 +1133,44 @@ const App: React.FC = () => {
           </button>
         </div>
       )}
+      {(data.diagnostics?.length ?? 0) > 0 && (
+        <div className="lint-diagnostics-banner" role="status">
+          <strong>{data.diagnostics!.length} tool issue{data.diagnostics!.length === 1 ? '' : 's'}.</strong>
+          <ul className="lint-diagnostics-banner__list">
+            {data.diagnostics!.slice(0, 5).map((diagnostic, index) => (
+              <li key={`${diagnostic.code}-${index}`}>
+                [{diagnostic.code}] {diagnostic.message}
+              </li>
+            ))}
+          </ul>
+          {data.diagnostics!.length > 5 && (
+            <div className="lint-diagnostics-banner__more">
+              +{data.diagnostics!.length - 5} more (see CLI log for details)
+            </div>
+          )}
+        </div>
+      )}
       {/* Toolbar */}
       <div className="lint-pane-toolbar">
         <div className="toolbar-group toolbar-group--status">
           <StatusFilterButton
             active={statusFilters.includes('fail') && statusFilters.length === 1}
             onClick={() => setStatusOnly('fail')}
-            title="Show only failing test cases"
+            title="Show only policy violations"
             icon={<ErrorIcon />}
             iconClassName="error"
             count={stats.fail}
-            label="Errors"
+            label="Failures"
+          />
+
+          <StatusFilterButton
+            active={statusFilters.includes('error') && statusFilters.length === 1}
+            onClick={() => setStatusOnly('error')}
+            title="Show only rule/tool runtime errors"
+            icon={<ErrorIcon />}
+            iconClassName="warning"
+            count={stats.error}
+            label="Tool errors"
           />
 
           <StatusFilterButton
@@ -1286,6 +1323,11 @@ const App: React.FC = () => {
             <span className="stat-value fail">{stats.fail}</span>
             <span className="stat-percent fail">({progressWidths.fail.toFixed(1)}%)</span>
           </div>
+          <div className="stat-item" title={`Tool errors: ${stats.error} (${progressWidths.error.toFixed(1)}%)`}>
+            <span className="stat-label">Tool:</span>
+            <span className="stat-value error">{stats.error}</span>
+            <span className="stat-percent error">({progressWidths.error.toFixed(1)}%)</span>
+          </div>
           <div className="stat-item" title="Total test cases">
             <span className="stat-label">Total:</span>
             <span className="stat-value">{stats.total}</span>
@@ -1300,10 +1342,11 @@ const App: React.FC = () => {
           </div>
         </div>
 
-        <div className="progress-bar" title="Distribution of pass, skip and fail results">
+        <div className="progress-bar" title="Distribution of pass, skip, fail and tool-error results">
           <div className="progress-segment pass" style={{ width: `${progressWidths.pass}%` }} />
           <div className="progress-segment skip" style={{ width: `${progressWidths.skip}%` }} />
           <div className="progress-segment fail" style={{ width: `${progressWidths.fail}%` }} />
+          <div className="progress-segment error" style={{ width: `${progressWidths.error}%` }} />
         </div>
       </div>
 
@@ -1326,7 +1369,7 @@ const App: React.FC = () => {
         <div className="filter-group">
           <div className="filter-group-title">Status</div>
           <div className="filter-options">
-            {(['fail', 'skip', 'pass'] as const).map(status => (
+            {(['fail', 'error', 'skip', 'pass'] as const).map(status => (
               <Checkbox
                 key={status}
                 checked={statusFilters.includes(status)}

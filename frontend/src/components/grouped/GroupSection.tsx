@@ -28,6 +28,7 @@ export const GroupSection: React.FC<GroupSectionProps> = React.memo(({
   const [visibleCount, setVisibleCount] = useState(50);
 
   const failCount = items.filter(i => i.status === 'fail').length;
+  const errorCount = items.filter(i => i.status === 'error').length;
   const skipCount = items.filter(i => i.status === 'skip').length;
   const passCount = items.filter(i => i.status === 'pass').length;
 
@@ -49,6 +50,7 @@ export const GroupSection: React.FC<GroupSectionProps> = React.memo(({
         <span className="group-count">{items.length} items</span>
         <span className="group-stats">
           {failCount > 0 && <span className="group-stat fail">{failCount} fail</span>}
+          {errorCount > 0 && <span className="group-stat error">{errorCount} error</span>}
           {skipCount > 0 && <span className="group-stat skip">{skipCount} skip</span>}
           {passCount > 0 && <span className="group-stat pass">{passCount} pass</span>}
         </span>

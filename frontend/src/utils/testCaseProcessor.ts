@@ -50,7 +50,10 @@ export const processTestCase = (
 
   let status: Status;
   let statusCode: number;
-  if (testcase.failure) {
+  if (testcase.failure?.type === 'RuntimeError') {
+    status = 'error';
+    statusCode = 0;
+  } else if (testcase.failure) {
     status = 'fail';
     statusCode = 1;
   } else if (testcase.skipped) {

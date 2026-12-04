@@ -65,6 +65,10 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({ 
                   <span className="shortcut-keys"><kbd>3</kbd></span>
                   <span className="shortcut-desc">Show passing</span>
                 </div>
+                <div className="shortcut-item">
+                  <span className="shortcut-keys"><kbd>4</kbd></span>
+                  <span className="shortcut-desc">Show tool errors</span>
+                </div>
               </div>
             </div>
             <div className="shortcuts-column">

@@ -41,15 +41,24 @@ export interface Rule {
   language: string;
 }
 
+export interface LintDiagnostic {
+  severity: 'error' | 'warning' | string;
+  code: string;
+  message: string;
+  rulePath?: string;
+  file?: string;
+}
+
 export interface LintResultsData {
   testsuites: TestSuite[];
   rules: Rule[];
+  diagnostics?: LintDiagnostic[];
 }
 
 // ========== Processed Types ==========
 
 export type Severity = 'HIGH' | 'MEDIUM' | 'LOW';
-export type Status = 'pass' | 'skip' | 'fail';
+export type Status = 'pass' | 'skip' | 'fail' | 'error';
 
 export interface ProcessedTestCase {
   name: string;
@@ -71,6 +80,7 @@ export interface ProgressWidths {
   pass: number;
   skip: number;
   fail: number;
+  error: number;
 }
 
 // ========== Component Props ==========

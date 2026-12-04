@@ -60,6 +60,32 @@ html, body {
   opacity: 1;
 }
 
+.lint-diagnostics-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+  padding: 8px 12px;
+  background: var(--ui-color-error-bg);
+  color: var(--ui-color-error-text);
+  border-bottom: 1px solid var(--ui-color-error);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.lint-diagnostics-banner strong {
+  font-weight: 600;
+}
+
+.lint-diagnostics-banner__list {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.lint-diagnostics-banner__more {
+  opacity: 0.85;
+}
+
 .cli-log-pane {
   display: flex;
   flex-direction: column;
@@ -343,6 +369,10 @@ html, body {
   color: var(--ui-color-error-text);
 }
 
+.stat-value.error {
+  color: var(--ui-color-warning);
+}
+
 .stat-percent {
   font-size: 11px;
   margin-left: 4px;
@@ -358,6 +388,10 @@ html, body {
 
 .stat-percent.fail {
   color: var(--ui-color-error-text);
+}
+
+.stat-percent.error {
+  color: var(--ui-color-warning);
 }
 
 /* Progress Bar */
@@ -384,6 +418,10 @@ html, body {
 
 .progress-segment.fail {
   background-color: var(--ui-color-error-text);
+}
+
+.progress-segment.error {
+  background-color: var(--ui-color-warning);
 }
 
 /* ========== Filter Panel ========== */
@@ -457,6 +495,10 @@ html, body {
 
 .status-skip {
   color: var(--ui-text-secondary);
+}
+
+.status-error {
+  color: var(--ui-color-warning);
 }
 
 /* ========== Presets ========== */
@@ -949,6 +991,11 @@ body.is-resizing-columns * {
   color: var(--ui-color-error-text);
 }
 
+.status-label.error {
+  background-color: var(--ui-color-warning-bg);
+  color: var(--ui-color-warning-text);
+}
+
 /* ========== Severity Labels ========== */
 .severity-label {
   display: inline-block;
@@ -1403,6 +1450,10 @@ body.is-resizing-columns * {
 
 .group-stat.fail {
   color: var(--ui-color-error-text);
+}
+
+.group-stat.error {
+  color: var(--ui-color-warning);
 }
 
 .group-stat.skip {
