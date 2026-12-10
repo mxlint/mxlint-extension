@@ -87,27 +87,48 @@ public class MxLintWebServerExtension : WebServerExtension
         webServer.AddRoute("wwwroot/api/diag", ServeDiag);
         _logService.Info($"Registered {files.Length} static file routes and API routes: api/* and wwwroot/api/*");
 
-        // Auto-run an initial lint when the app finishes loading so results are ready
-        // even if the MxLint pane has not been opened yet (e.g. in headless CI sessions).
+        // Auto-run an initial lint once the app is available so results are ready even if the MxLint
+        // pane has not been opened yet (e.g. in headless CI sessions). ExtensionLoaded can fire before this
+        // subscription exists or before CurrentApp is set, so the initial lint also starts from here.
         Subscribe<ExtensionLoaded>(TriggerInitialLint);
+        TriggerInitialLint();
     }
+
+    private int _initialLintStarted;
 
     private void TriggerInitialLint()
     {
-        var currentApp = CurrentApp;
-        if (currentApp == null)
+        if (Interlocked.Exchange(ref _initialLintStarted, 1) == 1)
         {
-            _logService.Info("ExtensionLoaded fired without a current app; skipping initial lint.");
             return;
         }
 
-        _logService.Info("ExtensionLoaded fired; starting initial lint in background.");
         _ = Task.Run(async () =>
         {
             try
             {
-                var mxlint = CreateMxLint(currentApp);
-                var lintSucceeded = await mxlint.Lint();
+                var currentApp = CurrentApp;
+                var deadline = DateTime.UtcNow.AddMinutes(10);
+                while (currentApp == null && DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(2));
+                    currentApp = CurrentApp;
+                }
+
+                if (currentApp == null)
+                {
+                    _logService.Info("No app was opened; skipping initial lint.");
+                    return;
+                }
+
+                if (!new MxLint(currentApp, _logService).IsEnabled())
+                {
+                    _logService.Info("MxLint is not enabled for this project; skipping initial lint.");
+                    return;
+                }
+
+                _logService.Info("App available; starting initial lint in background.");
+                var lintSucceeded = await CreateMxLint(currentApp).Lint();
                 if (!lintSucceeded)
                 {
                     _logService.Error("Initial lint run failed; UI may show outdated results.");
@@ -160,6 +181,12 @@ public class MxLintWebServerExtension : WebServerExtension
         try
         {
             var data = await File.ReadAllTextAsync(jsonPath, ct);
+            // Lets the UI show when these results were produced (mode switches copy the file but keep its time).
+            var resultsTime = File.GetLastWriteTimeUtc(jsonPath);
+            if (resultsTime > DateTime.UnixEpoch)
+            {
+                response.AddHeader("X-MxLint-Results-Time", resultsTime.ToString("o"));
+            }
             var jsonStream = new MemoryStream();
             jsonStream.Write(Encoding.UTF8.GetBytes(data));
             response.SendJsonAndClose(jsonStream);
@@ -307,6 +334,11 @@ public class MxLintWebServerExtension : WebServerExtension
             try
             {
                 var mxlint = new MxLint(CurrentApp, _logService);
+                if (!mxlint.IsEnabled())
+                {
+                    SendJson(response, new { success = false, error = "MxLint is not enabled for this project." }, 409);
+                    return;
+                }
                 await mxlint.EnsureConfigFile();
                 var content = await File.ReadAllTextAsync(configPath, ct);
                 SendJson(response, new { success = true, content });
@@ -456,6 +488,7 @@ public class MxLintWebServerExtension : WebServerExtension
             SendJson(response, new
             {
                 success = true,
+                enabled = mxlint.IsEnabled(),
                 diffModeEnabled = diff,
                 autoRefreshEnabled = autoRefresh
             });
@@ -609,6 +642,22 @@ public class MxLintWebServerExtension : WebServerExtension
                 {
                     _logService.Error($"Failed to persist diff setting: {ex.Message}");
                 }
+
+                if (ParseSwitchResults(data))
+                {
+                    var (ran, lintSucceeded, resultsOutdated) = await SwitchModeResults(CurrentApp, ct);
+                    SendJson(response, new
+                    {
+                        success = true,
+                        diffModeEnabled = _diffModeEnabled,
+                        ran,
+                        lintSucceeded,
+                        resultsOutdated,
+                        error = lintSucceeded ? null : "Lint workflow failed. Displayed results may be outdated."
+                    });
+                    return;
+                }
+
                 SendJson(response, new { success = true, diffModeEnabled = _diffModeEnabled });
                 return;
 
@@ -658,10 +707,73 @@ public class MxLintWebServerExtension : WebServerExtension
                 SendJson(response, new { success = true, ignored = true });
                 return;
 
+            case "enableMxLint":
+            {
+                await new MxLint(CurrentApp, _logService).Enable();
+                var (_, lintSucceeded) = await RunLintIfNeeded(CurrentApp, force: true, ct);
+                SendJson(response, new
+                {
+                    success = true,
+                    enabled = true,
+                    ran = true,
+                    lintSucceeded,
+                    error = lintSucceeded ? null : "Lint workflow failed. Displayed results may be outdated."
+                });
+                return;
+            }
+
+            case "disableMxLint":
+            {
+                var removeFiles = bool.TryParse(data["removeFiles"]?.ToString(), out var remove) && remove;
+                await _refreshLintLock.WaitAsync(ct);
+                try
+                {
+                    await new MxLint(CurrentApp, _logService).Disable(removeFiles);
+                }
+                finally
+                {
+                    _refreshLintLock.Release();
+                }
+                SendJson(response, new { success = true, enabled = false });
+                return;
+            }
+
             default:
                 SendJson(response, new { success = false, error = $"Unknown message: {message}" }, 400);
                 return;
         }
+    }
+
+    /// <summary>
+    /// Shows the last results of the newly selected diff mode. Switching to diff mode always lints the uncommitted
+    /// changes; switching to full mode never lints automatically and reports whether its results are outdated.
+    /// </summary>
+    private async Task<(bool Ran, bool LintSucceeded, bool ResultsOutdated)> SwitchModeResults(IModel currentApp, CancellationToken ct)
+    {
+        var diffMode = _diffModeEnabled;
+        if (!CreateMxLint(currentApp).IsEnabled())
+        {
+            return (false, true, false);
+        }
+
+        bool current;
+        await _refreshLintLock.WaitAsync(ct);
+        try
+        {
+            current = await CreateMxLint(currentApp).ActivateModeResults();
+        }
+        finally
+        {
+            _refreshLintLock.Release();
+        }
+
+        if (!diffMode)
+        {
+            return (false, true, !current);
+        }
+
+        var (ran, lintSucceeded) = await RunLintIfNeeded(currentApp, force: true, ct);
+        return (ran, lintSucceeded, false);
     }
 
     private async Task<(bool Ran, bool LintSucceeded)> RunLintIfNeeded(IModel currentApp, bool force, CancellationToken ct)
@@ -679,6 +791,11 @@ public class MxLintWebServerExtension : WebServerExtension
             if (!force && lastWrite <= _lastRefreshUpdateTime)
             {
                 _logService.Debug("HTTP refreshData: no changes detected.");
+                return (false, true);
+            }
+
+            if (!new MxLint(currentApp, _logService).IsEnabled())
+            {
                 return (false, true);
             }
 
@@ -782,6 +899,11 @@ public class MxLintWebServerExtension : WebServerExtension
         return bool.TryParse(value, out var parsed) && parsed;
     }
 
+    private static bool ParseSwitchResults(JsonObject data)
+    {
+        return bool.TryParse(data["switchResults"]?.ToString(), out var parsed) && parsed;
+    }
+
     private static void SendJson(HttpListenerResponse response, object payload, int statusCode = 200)
     {
         var json = JsonSerializer.Serialize(payload);
@@ -809,6 +931,11 @@ public class MxLintWebServerExtension : WebServerExtension
 
         try
         {
+            if (!File.Exists(Path.Combine(app.Root.DirectoryPath, "mxlint.yaml")))
+            {
+                return;
+            }
+
             var cachePath = Path.Combine(app.Root.DirectoryPath, ".mendix-cache");
             Directory.CreateDirectory(cachePath);
             var logPath = Path.Combine(cachePath, "mxlint.logs");

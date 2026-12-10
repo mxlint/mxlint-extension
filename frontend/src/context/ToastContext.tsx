@@ -1,4 +1,4 @@
-import { createContext, useContext, useCallback } from 'react';
+import { createContext, useContext, useCallback, useMemo } from 'react';
 import type { ToastOptions, ToastState, Severity } from '@/types/ui.types';
 
 interface ToastContextValue {
@@ -35,14 +35,13 @@ export const useToast = (): UseToastReturn => {
     [addToast]
   );
 
-  return {
-    toasts,
-    addToast,
-    removeToast,
-    clearAll,
+  // Stable references so consumers can safely list these helpers as effect dependencies.
+  const typed = useMemo(() => ({
     info: createTypedToast('info'),
     success: createTypedToast('success'),
     warning: createTypedToast('warning'),
     error: createTypedToast('error'),
-  };
+  }), [createTypedToast]);
+
+  return { toasts, addToast, removeToast, clearAll, ...typed };
 };
